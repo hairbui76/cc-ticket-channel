@@ -2,6 +2,13 @@
 
 Các thay đổi theo từng phiên bản của plugin Claude Code `ticket-channel` và broker đi kèm, mới nhất ở trên. Cách cài và cập nhật: xem hướng dẫn cho [broker](docs/guide/install.vi.md#nâng-cấp) và [plugin](docs/guide/coordinators.vi.md#plugin-claude-code).
 
+## 0.24.2 (worker Codex không còn kẹt ở "out of credits")
+
+- **Hết quota của gói là hết quota, không phải hết credits.** Workspace ChatGPT Team trả lời "out of credits" khi dùng hết cửa sổ 5 giờ hoặc 7 ngày. Worker hiểu là hết credits, mà trạng thái này chỉ được gỡ khi một turn chạy xong, trong khi worker bị chặn thì không nhận ticket: nó bị coi là không sẵn sàng nhiều ngày sau khi quota đã reset. Giờ worker báo `quota` và sẵn sàng lại khi cửa sổ đó reset.
+- **Hết credits thật hoặc lỗi thanh toán cũng tự gỡ.** Trong lúc bị chặn, worker tự thử một turn rất nhỏ 30 phút một lần và khi bấm **Refresh**.
+
+Không có migration. Khởi động lại các worker Codex.
+
 ## 0.24.1 (quota của worker Claude hiện đúng)
 
 - **Worker Claude đang rảnh vẫn báo đúng quota.** Trước đây worker chỉ biết quota khi đang chạy phiên, nên dashboard có thể hiện 100% nhiều giờ sau khi quota đã reset. Giờ mỗi worker tự hỏi API lúc kết nối, 10 phút một lần và khi bấm **Refresh** (một yêu cầu rất nhỏ; [chi tiết](docs/guide/workers.vi.md#worker-claude)).

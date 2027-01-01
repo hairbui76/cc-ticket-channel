@@ -22,7 +22,7 @@
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -1344,6 +1344,17 @@ async function containmentReady(options: Pick<Options, "containment" | "bwrap" |
   return false;
 }
 
+const ACCOUNT_CHECK_MS = 120_000;
+/** One tiny read-only turn outside the App Server session: whether the account answers it (UsageReporter.check). */
+async function accountAnswers(codex: string): Promise<boolean> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")));
+  const turn = Bun.spawn([codex, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+    "-c", "model_reasoning_effort=low", "Reply with exactly: OK"],
+    { cwd: tmpdir(), env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: ACCOUNT_CHECK_MS, killSignal: "SIGKILL" });
+  const answer = await new Response(turn.stdout).text();
+  return await turn.exited === 0 && /^OK\.?$/m.test(answer);
+}
+
 try {
   const options = config();
   if (options && !await containmentReady(options)) process.exitCode = EXIT_SANDBOX_UNAVAILABLE;
@@ -1365,7 +1376,7 @@ try {
       worker.startNotice = containmentWarning(options.containment, options.actor, "Codex");
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
-        pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat });
+        pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat, check: () => accountAnswers(options.codex) });
       running.onRateLimits = params => usage.updated(params);
       worker.onFirstConnect = () => usage.start();
       worker.onUsageRefresh = () => usage.refresh();

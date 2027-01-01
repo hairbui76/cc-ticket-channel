@@ -2,6 +2,13 @@
 
 Changes per release of the `ticket-channel` Claude Code plugin and the broker shipped with it, newest first. To install or update, see the guides for the [broker](docs/guide/install.md#upgrade) and the [plugin](docs/guide/coordinators.md#claude-code-plugin).
 
+## 0.24.2 (Codex workers no longer stuck at "out of credits")
+
+- **A used-up plan window is a quota, not credits.** A ChatGPT Team workspace answers "out of credits" when its 5-hour or 7-day window is used up. The worker took that as credits, which only a completed turn cleared, and a blocked worker gets no tickets: it stayed unavailable for days after the window had reset. It now reports `quota` and is available again when that window resets.
+- **Real credits and billing blocks end by themselves too.** While blocked, the worker tries one tiny turn every 30 minutes, and on **Refresh**.
+
+No migration. Restart the Codex workers.
+
 ## 0.24.1 (correct plan usage for Claude workers)
 
 - **Idle Claude workers report their real usage.** They learned it only from a running session, so the dashboard could show a window at 100% for hours after it had reset. Each worker now asks the API when it connects, every 10 minutes and on **Refresh** (one small request; [details](docs/guide/workers.md#usage-quota-and-tokens)).

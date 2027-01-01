@@ -71,6 +71,11 @@ export type UsageSource = {
   readonly threadId: string;
 };
 
+/** A window this full when a turn is refused for credits is what ran out: readings lag a few percent behind. */
+const NEARLY_FULL = 95;
+/** A credits or billing block is tested with a real turn this often, and at most every CHECK_GAP_MS on Refresh. */
+const CHECK_EVERY_MS = 30 * 60_000;
+const CHECK_GAP_MS = 60_000;
 const REFRESH_INTERVAL_MS = 5000;
 const REFRESH_READ_TIMEOUT_MS = 4000;
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -181,6 +186,9 @@ export type ReporterOptions = {
   pollMs?: number;
   /** Milliseconds after which unchanged usage is reported again (default 15 min). */
   heartbeatMs?: number;
+  /** Runs one tiny turn on the account: whether it was answered. A blocked worker gets no ticket, so nothing else would tell. */
+  check?: () => Promise<boolean>;
+  now?: () => number;
 };
 
 /**
@@ -206,10 +214,15 @@ export class UsageReporter {
   private started = false;
   private queue: Promise<void> = Promise.resolve();
   private blocked: Blocked | null = null;
+  /** The window a quota block waits for, when a turn was refused for credits with that window (nearly) full. */
+  private waitsFor: { id: string; resetsAt: number } | null = null;
+  private checkedAt = 0;
+  private now: () => number;
   private pollMs: number;
   private heartbeatMs: number;
 
   constructor(private source: UsageSource, private options: ReporterOptions) {
+    this.now = options.now ?? Date.now;
     this.pollMs = options.pollMs ?? 5 * 60_000;
     this.heartbeatMs = options.heartbeatMs ?? 15 * 60_000;
   }
@@ -273,12 +286,20 @@ export class UsageReporter {
 
   /**
    * A turn failed. A credits, billing, quota or rate-limit failure blocks the worker and is reported
-   * at once; any other failure changes nothing.
+   * at once; any other failure changes nothing. A Team workspace without extra credits answers "out of
+   * credits" when a plan window is used up: with a window (nearly) full that is a quota block, which
+   * ends when that window resets.
    */
   turnFailed(message: string, codexErrorInfo: unknown = null) {
-    const reason = classifyFailure(message, codexErrorInfo);
-    if (!reason) return;
+    const failure = classifyFailure(message, codexErrorInfo);
+    if (!failure) return;
     this.enqueue(async () => {
+      const full = failure !== "credits" ? undefined
+        : this.windows().filter(w => w.used_percent >= NEARLY_FULL && w.resets_at !== null && Date.parse(w.resets_at) > this.now())
+          .sort((a, b) => Date.parse(b.resets_at!) - Date.parse(a.resets_at!))[0];
+      const reason = full ? "quota" : failure;
+      this.waitsFor = full ? { id: full.id, resetsAt: Date.parse(full.resets_at!) } : null;
+      this.checkedAt = this.now();
       const since = this.blocked?.reason === reason ? this.blocked.since : new Date().toISOString();
       this.blocked = { reason, message: cleanMessage(message), since };
       await this.report();
@@ -297,11 +318,29 @@ export class UsageReporter {
   /** The current blocked state (null when not blocked). */
   get blockedState(): Blocked | null { return this.blocked && { ...this.blocked }; }
 
-  /** A quota or rate-limit block clears once every known window is below 100%. Credits and billing do not. */
+  /**
+   * A quota or rate-limit block clears once every known window is below 100%; one that waits for a
+   * window clears when that window has reset. Credits and billing clear only with a turn that works.
+   */
   private clearIfHeadroom() {
     if (!this.blocked || (this.blocked.reason !== "quota" && this.blocked.reason !== "rate_limit")) return;
     const windows = this.windows();
+    if (this.waitsFor) {
+      const { id, resetsAt } = this.waitsFor;
+      const window = windows.find(w => w.id === id);
+      if (this.now() < resetsAt && !(window && window.used_percent < NEARLY_FULL)) return;
+      this.waitsFor = null;
+    }
     if (windows.length && windows.every(window => window.used_percent < 100)) this.blocked = null;
+  }
+
+  /** A credits or billing block: try one tiny turn now and then (credits may have been added, or come back with the month). */
+  private async checkBlock(refresh: boolean) {
+    const { check } = this.options;
+    if (!check || !this.blocked || (this.blocked.reason !== "credits" && this.blocked.reason !== "billing")) return;
+    if (this.now() - this.checkedAt < (refresh ? CHECK_GAP_MS : CHECK_EVERY_MS)) return;
+    this.checkedAt = this.now();
+    if (await check().catch(() => false)) this.blocked = null;
   }
 
   private windows(): UsageWindow[] {
@@ -355,6 +394,9 @@ export class UsageReporter {
       return;
     }
     await this.report(refresh);
+    const before = this.blocked;
+    await this.checkBlock(refresh);
+    if (before && !this.blocked) await this.report();
   }
 
   private async report(force = false) {

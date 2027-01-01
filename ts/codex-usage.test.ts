@@ -95,3 +95,49 @@ test("an unavailable usage read leaves cached observations alone and skips the r
   }
 });
 
+
+/** A reporter over a settable rate-limit reading and clock; step() runs one read and returns the blocked state. */
+function blockable(check?: () => Promise<boolean>) {
+  const state = { now: Date.parse("2026-12-30T17:08:52Z"), used: 99, resets: "2026-12-30T21:05:21Z" };
+  const reporter = new UsageReporter({ threadId: "thread", async call(method) {
+    return method === "account/read" ? { account: { type: "chatgpt", planType: "team" } }
+      : { rateLimits: { primary: { usedPercent: state.used, windowDurationMins: 300, resetsAt: Date.parse(state.resets) / 1000 }, secondary: { usedPercent: 21 } } };
+  } }, { post: async () => {}, log() {}, now: () => state.now, check });
+  const internals = reporter as unknown as { queue: Promise<void>; enqueue(step: () => Promise<void>): void; read(refresh?: boolean): Promise<void> };
+  const settle = async () => { await internals.queue; return reporter.blockedState?.reason ?? null; };
+  reporter.start();
+  return { state, reporter, settle, step: (refresh = false) => { internals.enqueue(() => internals.read(refresh)); return settle(); } };
+}
+const TEAM = "Your workspace is out of credits. Add credits to continue.";
+
+test("out of credits with the 5-hour window used up is a quota that ends when the window resets", async () => {
+  const { state, reporter, settle, step } = blockable();
+  await settle();
+  reporter.turnFailed(TEAM, "other");
+  expect(await settle()).toBe("quota");
+  state.used = 98; // Readings lag and waver just below 100%: still used up.
+  expect(await step()).toBe("quota");
+  state.used = 100;
+  expect(await step()).toBe("quota");
+  Object.assign(state, { now: Date.parse("2026-12-30T21:06:00Z"), used: 0, resets: "2026-12-31T02:06:00Z" });
+  expect(await step()).toBeNull();
+  reporter.stop();
+});
+
+test("real credits stay blocked until the worker's own turn is answered, tried every 30 minutes or on Refresh", async () => {
+  let answers = false, tried = 0;
+  const { state, reporter, settle, step } = blockable(async () => { tried++; return answers; });
+  state.used = 40;
+  await step();
+  reporter.turnFailed(TEAM, "other");
+  expect(await settle()).toBe("credits");
+  state.now += 10 * 60_000;
+  expect([await step(), tried]).toEqual(["credits", 0]);
+  state.now += 20 * 60_000;
+  expect([await step(), tried]).toEqual(["credits", 1]);
+  answers = true;
+  state.now += 2 * 60_000;
+  expect([await step(), tried]).toEqual(["credits", 1]);
+  expect([await step(true), tried]).toEqual([null, 2]);
+  reporter.stop();
+});
