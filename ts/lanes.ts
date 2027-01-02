@@ -10,7 +10,7 @@
 //
 // With one lane the scheduler takes the tickets strictly in the order they came, without a guard and
 // without asking the broker anything but claim_task.
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { overlappingPaths } from "./leases";
 
@@ -88,6 +88,21 @@ export function resourceGuard(minFreeMb: number, windows: readonly QuotaWindow[]
 /** How a ticket's agent process ended. A ticket that was stopped says nothing and is not told to the breaker. */
 export type StartOutcome = { ms: number; output: boolean; detail?: string };
 
+/** What the breaker knows, for a worker process that does not outlive its agent's. */
+export type BreakerState = { failures: number; nextTry: number; message: string | null };
+export type BreakerStore = { load: () => unknown; save: (state: BreakerState) => void };
+
+/** The breaker's state in a file, which exists only while there is something to remember. Best effort. */
+export const breakerFile = (path: string): BreakerStore => ({
+  load: () => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return undefined; } },
+  save: state => {
+    try {
+      if (state.failures || state.message !== null) writeFileSync(path, JSON.stringify(state), { mode: 0o600 });
+      else rmSync(path, { force: true });
+    } catch { /* then the next process starts counting anew */ }
+  },
+});
+
 /**
  * Three tickets in a row whose agent process ended within 15 s without any output open the breaker: the
  * worker reports itself blocked and tries one ticket every 5 minutes. The first output of any ticket closes it.
@@ -95,41 +110,67 @@ export type StartOutcome = { ms: number; output: boolean; detail?: string };
 export class StartBreaker {
   private failures = 0;
   private nextTry = 0;
-  private opened = false;
+  private blocked: string | null = null;
 
-  /** changed: the blocked message, or null once the worker works again. */
-  constructor(private readonly changed: (message: string | null) => void, private readonly now: () => number = Date.now) {}
+  /**
+   * changed: the blocked message, or null once the worker works again. store: where the state outlives the process;
+   * changed is not called for what it held (see message).
+   */
+  constructor(private readonly changed: (message: string | null) => void, private readonly now: () => number = Date.now,
+              private readonly store?: BreakerStore) {
+    const state = store?.load() as Partial<BreakerState> | null | undefined;
+    if (typeof state !== "object" || state === null || !Number.isSafeInteger(state.failures) || !Number.isFinite(state.nextTry)) return;
+    this.failures = Math.min(Math.max(state.failures!, 0), START_FAILURES - 1);
+    if (typeof state.message !== "string") return;
+    this.blocked = state.message;
+    this.nextTry = Math.min(state.nextTry!, now() + RETRY_MS);
+  }
 
-  get open(): boolean { return this.opened; }
+  get open(): boolean { return this.blocked !== null; }
+  /** Why the worker does not claim, or null. */
+  get message(): string | null { return this.blocked; }
+
+  private save(): void { this.store?.save({ failures: this.failures, nextTry: this.nextTry, message: this.blocked }); }
 
   /** Milliseconds until a ticket may start: 0 while closed or when a try is due. */
-  wait(): number { return this.opened ? Math.max(0, this.nextTry - this.now()) : 0; }
+  wait(): number { return this.open ? Math.max(0, this.nextTry - this.now()) : 0; }
 
   /** A ticket starts: while open it is the one try of this period. */
-  trying(): void { if (this.opened) this.nextTry = this.now() + RETRY_MS; }
+  trying(): void {
+    if (!this.open) return;
+    this.nextTry = this.now() + RETRY_MS;
+    this.save();
+  }
 
   /** A ticket's agent process produced its first output (told once per ticket: an older ticket that goes on proves nothing). */
   worked(): void {
+    if (!this.failures && !this.open) return;
+    const opened = this.open;
     this.failures = 0;
-    if (!this.opened) return;
-    this.opened = false;
-    this.changed(null);
+    this.blocked = null;
+    this.save();
+    if (opened) this.changed(null);
   }
 
   /** A ticket's agent process is gone. */
   ended({ ms, output, detail }: StartOutcome): void {
-    if (this.opened) {
+    if (this.open) {
       if (output) return;
       // Counted from the end, so that a slow failing try is not followed by the next one at once.
       this.nextTry = this.now() + RETRY_MS;
+      this.save();
       return;
     }
-    if (output || ms >= START_FAILURE_MS) { this.failures = 0; return; }
-    if (++this.failures < START_FAILURES) return;
-    this.opened = true;
+    if (output || ms >= START_FAILURE_MS) {
+      if (this.failures) { this.failures = 0; this.save(); }
+      return;
+    }
+    if (++this.failures < START_FAILURES) return this.save();
     this.nextTry = this.now() + RETRY_MS;
-    this.changed(`${START_FAILURES} tickets in a row failed because the agent process died at start. Not claiming tickets; `
-      + `trying one every ${RETRY_MS / 60_000} minutes.${detail ? ` Last error: ${detail}` : ""}`);
+    this.blocked = `${START_FAILURES} tickets in a row failed because the agent process died at start. Not claiming tickets; `
+      + `trying one every ${RETRY_MS / 60_000} minutes.${detail ? ` Last error: ${detail}` : ""}`;
+    this.save();
+    this.changed(this.blocked);
   }
 }
 

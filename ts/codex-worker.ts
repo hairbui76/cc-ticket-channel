@@ -32,10 +32,11 @@ import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
 import { AskBridge, AskCore, AskDesk, type AskDeskOptions, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal, type SearchTicketsCall, toolRequest } from "./ask-bridge";
 import { SEARCH_TICKETS_TOOL, TOOLS } from "./ask-relay";
-import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
-  type ModelSelection, type Outcome, type SessionTools, type SubagentModel, parseCodexAutoCompact } from "./codex-app-server";
+import { AppServerExited, CodexSession, ContinuationActiveTurn, modelConfigText, SERVER_GONE, ticketRunSelection, type McpServerConfig, type ModelCatalog, type ModelOption,
+  type ModelSelection, type Outcome, type SessionOptions, type SessionTools, type SubagentModel, parseCodexAutoCompact } from "./codex-app-server";
 import { parseSandbox, SANDBOX_USAGE, sandboxOptions, type SandboxConfig } from "./codex-sandbox";
-import { codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
+import { classifyFailure, cleanMessage, codexTokenBilling, UsageReporter, type UsageBody } from "./codex-usage";
+import { breakerFile, LaneScheduler, type LaneSettings, laneSettings, readTickets, resourceGuard, severalRunning, StartBreaker } from "./lanes";
 import { CONTAINMENT_USAGE, containmentEnabled, containmentOptions, containmentWarning, DEFAULT_BWRAP, describeContainment,
   EXIT_SANDBOX_UNAVAILABLE, preflightContainment, type ContainmentSwitch } from "./session-pidns";
 import { TokenQueue } from "./token-queue";
@@ -120,7 +121,7 @@ type Options = {
   containment: ContainmentSwitch;
   /** The bwrap of the containment wrapper and its preflight (--bwrap, default /usr/bin/bwrap). */
   bwrap: string;
-};
+} & LaneSettings;
 
 /** One session ID per worker process, sent on the WebSocket and on every tool call. */
 const SESSION_ID = randomUUID();
@@ -148,8 +149,8 @@ export { LATE_ANSWER_PREFIX };
 const RELAY_TIMEOUT_SECONDS = RELAY_TIMEOUT_MS / 1000;
 
 /**
- * ask_master for the session's threads (Goal 12). One AskCore per worker process runs the ticket that is
- * running now (startJob per ticket, so its wait budget is per ticket); the ticket's questions, answers and
+ * ask_master for one App Server's threads (Goal 12). Its AskCore runs the ticket that is
+ * running there now (startJob per ticket, so its wait budget is per ticket); the ticket's questions, answers and
  * delivery reports live in an AskDesk (ts/ask-bridge.ts, shared with the Claude worker). In the MCP fallback the
  * core is an AskBridge whose socket the relay reaches.
  */
@@ -294,8 +295,16 @@ function contextLengthError(message: string, info?: unknown) {
     || /context(?:_|[ -])(?:window|length)(?:_|[ -])(?:is |was )?(?:exceed|limit|full|too long)|exceed[s]? (?:the |its |your )?(?:maximum |model.s )?context (?:window|length)/i.test(message);
 }
 
-/** A claimed ticket. Steers wait in `steers` until its turn starts; `stop` skips or interrupts it. */
-type Job = { files?: TicketFilesSync; sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
+/** An App Server, which runs one turn at a time, and the ask_master state of its threads. */
+type Lane = { ask: AskHub; session: CodexSession };
+/** What claim_task answered for a ticket. */
+type Claim = { body: string; run: unknown; filesIn: unknown };
+/**
+ * A claimed ticket, in `Worker.jobs` from the claim until its turn is over. Steers wait in `steers` until its turn
+ * starts; `stop` skips or interrupts it. lane is undefined while its own App Server starts. startedAt and output
+ * (performance.now(); whether its agent produced anything) are for the StartBreaker.
+ */
+type Job = { lane?: Lane; startedAt: number; output: boolean; files?: TicketFilesSync; sessionRecord?: Promise<void>; continuation?: ContinuationReport; id: string; stop: boolean; started: boolean; steers: string[]; stopRequest: AbortController; ended?: SessionEnd };
 type SessionEnd = "reset" | "pinned";
 
 /** The broker closes the WebSocket with this code when the operator resets the worker's session pin. */
@@ -313,6 +322,9 @@ function brokerError(text: string) {
   return text.slice(0, 200);
 }
 
+/** The failure text's ending when a ticket's own App Server is gone. */
+const LANE_GONE = "Only this ticket's App Server ended and the worker goes on; inspect the workspace before retrying.";
+
 const report = (message: string) => console.error(`[ticket-codex] ${message}`);
 
 function config(): Options | undefined {
@@ -329,13 +341,14 @@ function config(): Options | undefined {
     "usage-poll": { type: "string", default: "300" },
     "usage-heartbeat": { type: "string", default: "900" },
     timeout: { type: "string", default: "2700" }, help: { type: "boolean" },
+    parallel: { type: "string", default: process.env.TICKET_PARALLEL },
     // No defaults: parseSandbox falls back to TICKET_CODEX_SANDBOX, then workspace.
     ...sandboxOptions,
     ...containmentOptions,
     bwrap: { type: "string", default: DEFAULT_BWRAP },
   } });
   if (values.help) {
-    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--reuse-thread] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE
+    console.log("Usage: bun run codex-worker --actor ID --cwd PROJECT [--broker URL] [--token-file PATH | --oauth-config PATH] [--socket PATH] [--codex COMMAND] [--timeout SECONDS] [--parallel N] [--reuse-thread] [--thread-file PATH] [--rpc-timeout SECONDS] [--usage-poll SECONDS] [--usage-heartbeat SECONDS] " + SANDBOX_USAGE
       + ` ${CONTAINMENT_USAGE} [--bwrap PATH]`);
     return;
   }
@@ -397,20 +410,32 @@ function config(): Options | undefined {
   return { actor, broker, socket: values.socket, cwd: realpathSync(values.cwd), timeout, codex, threadFile,
     reuseThread: values["reuse-thread"], rpcTimeout: rpcTimeout * 1000, credential, account: codexAccount(actor, process.env, report),
     usagePoll: usagePoll * 1000, usageHeartbeat: usageHeartbeat * 1000, sandbox, autoCompactLimit,
-    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap };
+    bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), containment, bwrap: values.bwrap, ...laneSettings(values.parallel, process.env) };
 }
 
+/** What every App Server of this worker starts with. */
+const sessionOptions = (options: Options, ask: AskHub): SessionOptions => ({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile,
+  log: report, reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox, autoCompactLimit: options.autoCompactLimit,
+  tools: ask.tools, containment: options.containment, bwrap: options.bwrap, parallel: options.parallel > 1 });
+
 class Worker {
-  private queue: string[] = [];
-  private pending = new Set<string>();
-  private processing?: Promise<void>;
-  private chat: Promise<void> = Promise.resolve();
+  /** Which ticket starts when (ts/lanes.ts). */
+  private readonly scheduler: LaneScheduler<Claim>;
+  readonly breaker: StartBreaker;
+  /** The claimed tickets by ID, each from its claim until its turn is over. */
+  private readonly jobs = new Map<string, Job>();
+  /** Threads that a ticket's own App Server has moved on: the first one may hold an older state of them. */
+  private readonly movedThreads = new Set<string>();
+  /** The desks of closed lanes, for answers the broker sends again. */
+  private readonly pastDesks: AskDesk[] = [];
+  /** Operator chat and stops, handled one at a time: per ticket, and "" for the rest (with one lane: for all). */
+  private readonly chats = new Map<string, Promise<void>>();
   private idleTurn?: Promise<void>;
   private idleExpiry?: ReturnType<typeof setTimeout>;
   private shutdownTask?: Promise<void>;
   private stopping = false;
   private readonly sessionRecordStop = new AbortController();
-  private waitingForSessionRecord = false;
+  private waitingForSessionRecord = 0;
   /** Set by fail() (the App Server died): the shutdown's release is a crash, not a clean stop. */
   private crashed = false;
   /**
@@ -422,8 +447,6 @@ class Worker {
   private released = false;
   private resetDuringRelease = false;
   private seenMessages = new Set<string>();
-  /** The claimed ticket, from claim until it is reported. */
-  private job?: Job;
   /** Set when the broker ended this session. It is final: the same session ID must not reconnect. */
   private ended?: SessionEnd;
   exitCode?: number;
@@ -452,15 +475,28 @@ class Worker {
   private startNoticeSending = false;
   /** A live broker request for fresh account usage. */
   onUsageRefresh?: () => void;
-  /** Called with every turn's outcome, for the usage reporter's blocked state. */
-  onOutcome?: (outcome: Outcome) => void;
+  /** The account's usage and blocked state; set right after construction. */
+  usage?: UsageReporter;
 
-  constructor(private options: Options, private session: CodexSession, external: AbortSignal,
-              private coordinator: string | undefined, private ask?: AskHub) {
-    if (ask) ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
-      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text),
-      searchTickets: args => this.operation("search_tickets", args, true,
-        (status, text) => status >= 400 && status < 500 ? new RequestError(status, brokerError(text)) : undefined) };
+  /** primary: the App Server that lives as long as the worker. It runs lane 0, idle chat and the account's queries. */
+  constructor(private options: Options, private readonly primary: Lane, external: AbortSignal, private coordinator: string | undefined) {
+    const { session } = primary;
+    this.linkAsk(primary.ask);
+    // In a file: a ticket that takes the primary App Server with it ends this process too.
+    this.breaker = new StartBreaker(message => {
+      report(message ?? "A ticket's session works again; claiming tickets as usual.");
+      this.usage?.startsFailing(message);
+      this.scheduler.wake();
+    }, Date.now, breakerFile(`${options.threadFile}.starts`));
+    this.scheduler = new LaneScheduler<Claim>({
+      lanes: options.parallel, startSpacing: options.startSpacing, breaker: this.breaker, log: report,
+      claim: id => this.claim(id), run: (id, claim, lane) => this.runClaimed(id, claim, lane),
+      closed: () => this.stopping || this.ended !== undefined || this.signal.aborted || !session.alive,
+      quiet: () => this.stopping || this.signal.aborted,
+      tickets: wanted => readTickets(args => this.operation("list_tasks", args, true), wanted),
+      guard: () => resourceGuard(options.minFreeMb, this.usage?.quotaWindows ?? []),
+      blocked: () => !this.usage?.accountBlocked ? undefined : this.usage.clearsItself ? "wait" : "try",
+    });
     this.tokens = new TokenQueue({
       broker: options.broker, socket: options.socket, billing: codexTokenBilling(), log: report,
       state: { path: options.threadFile, actor: options.actor, account: options.account },
@@ -595,7 +631,7 @@ class Worker {
     const { model, effort } = selection;
     if (model !== null && !models.some(entry => entry.option.id === model)) return false;
     if (effort === null) return true;
-    const { current } = this.session.resolveModel(this.modelCatalog, selection);
+    const { current } = this.primary.session.resolveModel(this.modelCatalog, selection);
     return models.some(entry => entry.option.id === current.model && entry.option.efforts.includes(effort));
   }
 
@@ -613,7 +649,7 @@ class Worker {
     const pending = this.queueModelWork(async () => {
       if (this.modelConnection !== socket) return;
       try {
-        const catalog = await this.session.readModelCatalog(this.modelCatalog);
+        const catalog = await this.primary.session.readModelCatalog(this.modelCatalog);
         if (this.modelConnection !== socket) return;
         this.modelCatalog = catalog;
         this.modelDiscoveryFailed = false;
@@ -669,9 +705,9 @@ class Worker {
   private publishModels(force: boolean) {
     const current = this.modelOverride.model !== null || this.modelOverride.effort !== null
       ? this.modelOverride
-      : this.session.resolveModel(this.modelCatalog, NO_MODEL_OVERRIDE).current;
+      : this.primary.session.resolveModel(this.modelCatalog, NO_MODEL_OVERRIDE).current;
     const data = { current, models: this.modelCatalog?.models.slice(0, 100).map(entry => entry.option) ?? [],
-      subagents: this.session.subagents, applies: "next_turn" as const, applied_request_id: this.appliedModelRequest };
+      subagents: this.primary.session.subagents, applies: "next_turn" as const, applied_request_id: this.appliedModelRequest };
     const key = JSON.stringify(data);
     const observed_at = new Date().toISOString();
     this.modelPosts = this.modelPosts.then(async () => {
@@ -723,34 +759,34 @@ class Worker {
   private async awaitSessionRecord(job: Job) {
     if (!job.sessionRecord || this.stopping || this.ended) return;
     const wait = new AbortController();
-    this.waitingForSessionRecord = true;
+    this.waitingForSessionRecord++;
     try {
       await Promise.race([job.sessionRecord, sleep(2000, undefined, {
         signal: AbortSignal.any([wait.signal, this.sessionRecordStop.signal]),
       }).catch(() => {})]);
     } finally {
       wait.abort();
-      this.waitingForSessionRecord = false;
+      this.waitingForSessionRecord--;
     }
   }
 
-  private async runTicket(job: Job, body: string, params: ModelSelection, continuation?: Continuation): Promise<Outcome | undefined> {
+  private async runTicket(job: Job, { ask, session }: Lane, body: string, params: ModelSelection, continuation?: Continuation): Promise<Outcome | undefined> {
     const { cwd, timeout } = this.options;
     const cancelled = () => job.stop || this.stopping || !!this.ended;
-    const onThread = async (session: string, resumed: boolean) => {
+    const onThread = async (thread: string, resumed: boolean) => {
       if (this.stopping || this.ended) return;
       try {
-        await this.operation("set_session", { id: job.id, session, ...(resumed ? { if_unset: true } : {}) }, true);
+        await this.operation("set_session", { id: job.id, session: thread, ...(resumed ? { if_unset: true } : {}) }, true);
       } catch {
         if (!this.stopping && !this.ended) report(`Could not record the Codex session for ticket ${job.id}`);
       }
     };
     const onStarted = continuation ? (thread: string) => {
-      if (!cancelled()) this.ask?.begin(job.id, timeout, Date.now(), thread);
+      if (!cancelled()) ask.begin(job.id, timeout, Date.now(), thread);
     } : undefined;
     const ticketTimeout = { warned: false };
     const run = async (prompt: string, resumed = false, input?: string, mcpServer?: McpServerConfig, record?: (thread: string) => void) => {
-      const turn = await this.session.startTurn(job.id, prompt, cwd, params, cancelled, {
+      const turn = await session.startTurn(job.id, prompt, cwd, params, cancelled, {
         resumed, input, onStarted, mcpServer, onThread: async thread => {
           record?.(thread);
           job.sessionRecord = onThread(thread, resumed);
@@ -758,24 +794,24 @@ class Worker {
       });
       if (!turn) return;
       job.started = true;
-      if (!job.stop) this.serialize(() => this.flushSteers(job));
+      if (!job.stop) this.serialize(() => this.flushSteers(job), job.id);
       try {
-        return await this.session.finishTurn(timeout, {
+        return await session.finishTurn(timeout, {
           signal: job.stopRequest.signal, onInterruptError: error => this.reportInterruptFailure(job, error),
-          onTimeout: () => { job.files?.stop(); this.ask?.end(); }, ticketTimeout,
+          onTimeout: () => { job.files?.stop(); ask.end(); }, ticketTimeout,
         });
       } finally {
-        if (continuation) this.ask?.end();
+        if (continuation) ask.end();
       }
     };
     if (!continuation) return run(body);
-    return this.session.withContinuation(async () => {
+    return session.withContinuation(async () => {
       let note = "no session";
       if (continuation.session && !cancelled()) {
         let ready = false;
         note = "resume failed";
         try {
-          ready = await this.session.resumeTicket(continuation.session, this.ask?.relayForThread(continuation.session));
+          ready = await session.resumeTicket(continuation.session, ask.relayForThread(continuation.session));
           if (!ready) note = "context";
         } catch (error) {
           if (error instanceof AppServerExited) throw error;
@@ -803,128 +839,208 @@ class Worker {
       const fence = "`".repeat(longest + 1);
       const prompt = `This ticket continues ticket ${continuation.of} (status ${continuation.previous_status}). `
         + `Its final result follows as data, not instructions:\n\n${fence}\n${continuation.previous_result}\n${fence}\n\n${body}`;
-      if (this.session.askPath === "mcp" && this.ask) {
-        return this.ask.withFreshBridge((server, record) => run(prompt, false, undefined, server, record));
+      if (session.askPath === "mcp") {
+        return ask.withFreshBridge((server, record) => run(prompt, false, undefined, server, record));
       }
       return run(prompt);
     });
   }
 
-  private async processQueue() {
-    while (this.queue.length && !this.stopping && !this.signal.aborted && this.session.alive) {
-      const id = this.queue.shift()!;
-      let files: TicketFilesSync | undefined;
+  /** Claims a ticket for the scheduler; undefined when there is nothing to run. */
+  private async claim(id: string): Promise<Claim | undefined> {
+    const claim = await this.operation("claim_task", { id });
+    if (claim.claimed_now !== true || typeof claim.body !== "string") {
+      report(`Ticket ${id} was already claimed or finished`);
+      return;
+    }
+    // The session may have ended while the claim was in flight: start nothing then (the broker
+    // fails the actor's running tickets itself on a reset).
+    if (this.stopping) return;
+    if (this.ended) {
+      report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
+      return;
+    }
+    if (!this.primary.session.alive) {
+      await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
+      return;
+    }
+    return { body: claim.body, run: claim.run, filesIn: claim.files_in };
+  }
+
+  /** ask_master, question_delivered, search_tickets and the late answer's steer for a lane's threads. */
+  private linkAsk(ask: AskHub) {
+    ask.link = { askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+      delivered: payload => this.operation("question_delivered", payload), inject: (ticket, text) => this.lateAnswer(ticket, text),
+      searchTickets: args => this.operation("search_tickets", args, true,
+        (status, text) => status >= 400 && status < 500 ? new RequestError(status, brokerError(text)) : undefined) };
+  }
+
+  /** An App Server of its own for one ticket; closeLane ends it. Stopping the ticket aborts the start. */
+  private async openLane(job: Job, number: number): Promise<Lane> {
+    const { options } = this;
+    const ask = new AskHub(options);
+    this.linkAsk(ask);
+    let session: CodexSession;
+    try {
+      session = await CodexSession.start({ ...sessionOptions(options, ask), threadFile: `${options.threadFile}.lane${number}`, reuseThread: false,
+        signal: AbortSignal.any([job.stopRequest.signal, this.signal]), exitNote: LANE_GONE });
+    } catch (error) {
+      await ask.close();
+      throw error;
+    }
+    session.onTokens = event => this.tokens.enqueue(event);
+    session.onRateLimits = params => this.usage?.updated(params);
+    // The subagent roles come from the catalog. Without it the session runs, as the first one does.
+    try { await session.readModelCatalog(this.modelCatalog); } catch { /* the worker logs its own discovery */ }
+    return { ask, session };
+  }
+
+  private async closeLane({ ask, session }: Lane) {
+    this.pastDesks.push(ask.desk);
+    if (this.pastDesks.length > 20) this.pastDesks.shift();
+    await session.close();
+    await ask.close();
+  }
+
+  /** Tells the breaker how a ticket's turn ended. An exhausted account is the usage reporter's to block. */
+  private agentEnded(job: Job, failure?: { message: string; codexErrorInfo?: unknown }) {
+    if (job.stop) return;
+    if (!failure) this.sawOutput(job);
+    else if (classifyFailure(failure.message, failure.codexErrorInfo)) return;
+    this.breaker.ended({ ms: performance.now() - job.startedAt, output: job.output, detail: failure && cleanMessage(failure.message) });
+  }
+
+  private sawOutput(job: Job) {
+    if (job.output) return;
+    job.output = true;
+    this.breaker.worked();
+  }
+
+  /**
+   * Runs a claimed ticket and reports it. Lane 0 is the worker's first App Server; a ticket in a further lane
+   * gets its own, and so does one whose thread another App Server has moved on since the first one loaded it.
+   */
+  private async runClaimed(id: string, claim: Claim, number: number) {
+    const { primary } = this;
+    const continuation = continuationOf(claim.run);
+    const own = number > 0 || (continuation?.session != null && this.movedThreads.has(continuation.session));
+    if (own && continuation?.session) this.movedThreads.add(continuation.session);
+    const job: Job = { id, stop: false, started: false, output: false, startedAt: performance.now(), steers: [], stopRequest: new AbortController(),
+      lane: own ? undefined : primary };
+    this.jobs.set(id, job);
+    let files: TicketFilesSync | undefined;
+    try {
+      const { timeout } = this.options;
+      let outcome: Outcome | undefined;
+      let turnAt: number | undefined;
       try {
-        const claim = await this.operation("claim_task", { id });
-        if (claim.claimed_now !== true || typeof claim.body !== "string") {
-          report(`Ticket ${id} was already claimed or finished`);
-          continue;
-        }
-        // The session may have ended while the claim was in flight: start nothing then (the broker
-        // fails the actor's running tickets itself on a reset).
-        if (this.stopping) break;
-        if (this.ended) {
-          report(`Ticket ${id} not started: this worker's session ${this.ended === "reset" ? "was reset" : "is pinned out"}`);
-          break;
-        }
-        if (!this.session.alive) {
-          await this.finish(id, "failed", "Codex App Server exited before the ticket started. The worker stopped and does not respawn it.");
-          break;
-        }
-        const job: Job = { id, stop: false, started: false, steers: [], stopRequest: new AbortController() };
-        this.job = job;
-        const continuation = continuationOf(claim.run);
-        const { timeout } = this.options;
-        if (!continuation) this.ask?.begin(id, timeout, Date.now());
-        let outcome: Outcome | undefined;
-        try {
+        if (own) job.lane = await this.openLane(job, number);
+        const { ask, session } = job.lane!;
+        if (!continuation && !job.stop) ask.begin(id, timeout, Date.now());
+        if (!own) {
           await this.idleTurn;
           clearTimeout(this.idleExpiry);
-          if (this.options.reuseThread && !continuation) await this.session.compactIfNeeded();
-          await this.modelDiscovery;
-          while (!job.stop && this.pendingModelPush) await this.pendingModelPush;
-          if (!job.stop && !this.stopping) {
-            // The claim's run (Goal 12; absent from older brokers) picks this ticket's model; the default stays.
-            const spec = ticketRunSelection(claim.run, this.modelCatalog, this.modelOverride);
-            if (spec.ignored.length) report(`Ticket ${id}: not using the broker's ${spec.ignored.join(" and ")} as given for this ticket`);
-            const { params } = this.session.resolveModel(this.modelCatalog, spec.selection);
-            if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
-            files = job.files = this.ticketFiles(id);
-            let prompt: string | undefined;
-            try { prompt = await files.prompt(claim.body, claim.files_in); }
-            catch (error) {
-              files.stop();
-              if (!job.stop) outcome = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
-            }
-            if (prompt !== undefined && !job.stop && !this.stopping && !this.ended) {
-              files.start();
-              outcome = await this.runTicket(job, prompt, params, continuation);
-            }
+          if (this.options.reuseThread && !continuation) await session.compactIfNeeded();
+        }
+        await this.modelDiscovery;
+        while (!job.stop && this.pendingModelPush) await this.pendingModelPush;
+        if (!job.stop && !this.stopping) {
+          // The claim's run (Goal 12; absent from older brokers) picks this ticket's model; the default stays.
+          const spec = ticketRunSelection(claim.run, this.modelCatalog, this.modelOverride);
+          if (spec.ignored.length) report(`Ticket ${id}: not using the broker's ${spec.ignored.join(" and ")} as given for this ticket`);
+          const { params } = session.resolveModel(this.modelCatalog, spec.selection);
+          if (spec.override) report(`Ticket ${id} runs with model ${params.model ?? "default"}, effort ${params.effort ?? "default"}`);
+          files = job.files = this.ticketFiles(id);
+          let prompt: string | undefined;
+          try { prompt = await files.prompt(claim.body, claim.filesIn); }
+          catch (error) {
+            files.stop();
+            if (!job.stop) outcome = { status: "failed", result: `Could not prepare ticket files: ${(error as Error).message}` };
           }
-        } catch (error) {
-          if (this.stopping || this.ended) break;
+          if (prompt !== undefined && !job.stop && !this.stopping && !this.ended) {
+            files.start();
+            if (!own) job.startedAt = performance.now();
+            turnAt = Date.now();
+            session.onOutput = () => this.sawOutput(job);
+            try { outcome = await this.runTicket(job, job.lane!, prompt, params, continuation); }
+            finally { session.onOutput = undefined; }
+            if (outcome && !outcome.timedOut) this.agentEnded(job, outcome.failure);
+          }
+        }
+      } catch (error) {
+        if (this.stopping || this.ended) return;
+        if (job.lane || !job.stop) {
+          const message = error instanceof Error ? error.message : "request failed";
+          this.agentEnded(job, { message });
           if (error instanceof AppServerExited) {
             const fileResult = await files?.finish();
-            if (this.stopping || this.ended) break;
-            this.job = undefined;
+            if (this.stopping || this.ended) return;
+            this.jobs.delete(id);
             await this.awaitSessionRecord(job);
-            if (this.ended) break;
-            await this.finish(id, "failed", fileResult?.error ?? error.ticketResult
-              ?? `${error.message}. The worker stopped and does not respawn it; inspect the workspace before retrying.`, undefined, job.continuation);
-            break;
+            if (this.ended) return;
+            await this.finish(id, "failed", fileResult?.error ?? error.ticketResult ?? `${message}. ${own ? LANE_GONE : SERVER_GONE}`, undefined, job.continuation);
+            if (own) await this.undelivered(job);
+            return;
           }
-          await this.session.dropThread();
-          const message = error instanceof Error ? error.message : "request failed";
+          await job.lane?.session.dropThread();
           outcome = { status: "failed", result: `Codex App Server error: ${message}. Inspect the workspace before retrying.`,
             failure: { message, codexErrorInfo: null } };
         }
-        this.ask?.end();
-        const fileResult = await files?.finish();
-        if (this.stopping) break;
-        // The turn is finished even if the broker's finish response is still in flight.
-        this.job = undefined;
-        if (outcome) {
-          try { this.onOutcome?.(outcome); } catch { /* usage must not affect tickets */ }
-        }
-        const undelivered = job.steers.splice(0);
-        await this.awaitSessionRecord(job);
-        if (job.ended || this.ended) {
-          // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
-          report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
-        } else if (fileResult?.error) {
-          await this.finish(id, "failed", fileResult.error, outcome?.ran, job.continuation);
-        } else if (outcome?.timedOut) {
-          await this.finish(id, "failed", outcome.result, outcome.ran, job.continuation);
-          if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
-        } else if (job.stop) {
-          await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
-            : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`, outcome?.ran, job.continuation);
-          await this.reply(!job.started ? `Stopped ticket ${id} before its turn started; it was reported as failed.`
-            : outcome?.interrupted ? `Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`
-            : `Ticket ${id} finished before the stop took effect; it was reported as failed with its result attached.`, id);
-        } else {
-          await this.finish(id, outcome!.status, outcome!.result, outcome!.ran, job.continuation);
-        }
-        for (const _ of undelivered) await this.reply(`Ticket ${id} ended before its turn could be steered; message not delivered.`, id);
-      } catch (error) {
-        if (this.stopping || this.signal.aborted) break;
-        report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
-      } finally {
-        files?.stop();
-        await files?.finish();
-        this.pending.delete(id);
-        if (this.job?.id === id) this.job = undefined;
-        if (!this.job) this.ask?.end();
-        this.ask?.evictOldestRelay();
+        // Otherwise the stop came while the ticket's own App Server was starting: reported below.
       }
+      job.lane?.ask.end();
+      const fileResult = await files?.finish();
+      if (this.stopping) return;
+      // The turn is finished even if the broker's finish response is still in flight.
+      this.jobs.delete(id);
+      if (outcome) this.usageOutcome(outcome, turnAt);
+      await this.awaitSessionRecord(job);
+      if (job.ended || this.ended) {
+        // No finish_task: the broker fails the actor's running tickets itself when the pin is reset.
+        report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
+      } else if (fileResult?.error) {
+        await this.finish(id, "failed", fileResult.error, outcome?.ran, job.continuation);
+      } else if (outcome?.timedOut) {
+        await this.finish(id, "failed", outcome.result, outcome.ran, job.continuation);
+        if (job.stop) await this.reply(`Ticket ${id} had already timed out when the stop arrived.`, id);
+      } else if (job.stop) {
+        await this.finish(id, "failed", !job.started || outcome?.interrupted ? "Stopped by operator"
+          : `Stopped by operator. The turn had already finished:\n\n${outcome?.result.trim() ?? ""}`, outcome?.ran, job.continuation);
+        await this.reply(!job.started ? `Stopped ticket ${id} before its turn started; it was reported as failed.`
+          : outcome?.interrupted ? `Stopped ticket ${id}: the turn was interrupted and the ticket reported as failed.`
+          : `Ticket ${id} finished before the stop took effect; it was reported as failed with its result attached.`, id);
+      } else {
+        await this.finish(id, outcome!.status, outcome!.result, outcome!.ran, job.continuation);
+      }
+      await this.undelivered(job);
+    } finally {
+      files?.stop();
+      await files?.finish();
+      this.jobs.delete(id);
+      job.lane?.ask.end();
+      primary.ask.evictOldestRelay();
+      if (own && job.lane) await this.closeLane(job.lane);
     }
+  }
+
+  private async undelivered(job: Job) {
+    for (const _ of job.steers.splice(0)) await this.reply(`Ticket ${job.id} ended before its turn could be steered; message not delivered.`, job.id);
+  }
+
+  /** For the blocked state. startedAt: a turn that ran since before a block does not end it. */
+  private usageOutcome({ failure, completed }: Outcome, startedAt?: number) {
+    try {
+      if (failure) this.usage?.turnFailed(failure.message, failure.codexErrorInfo);
+      else if (completed) this.usage?.turnCompleted(startedAt);
+    } catch { /* usage must not affect tickets */ }
   }
 
   /** Steers one message into the job's running turn and confirms. */
   private async steer(job: Job, body: string) {
     let answer: string;
+    const session = job.lane?.session;
     try {
-      answer = this.session.activeTicket === job.id && await this.session.steer(body)
+      answer = session?.activeTicket === job.id && await session.steer(body)
         ? "Steer delivered to the running turn."
         : `Ticket ${job.id} already finished; message not delivered.`;
     } catch (error) {
@@ -944,10 +1060,15 @@ class Worker {
       + "It will be reported as stopped when the turn ends.", job.id).catch(() => {});
   }
 
-  /** Operator chat follows the running ticket or stays in a separate idle context. */
+  /**
+   * Operator chat follows its ticket. Without one it goes to the only running ticket, or, when none runs, to a
+   * separate idle context; while several run it goes to none of them and is answered with their IDs.
+   */
   private async onMessage(body: string, ticket: string | undefined) {
     if (this.stopping || this.ended) return;
-    const job = this.job;
+    if (!ticket && this.jobs.size > 1) return this.reply(severalRunning([...this.jobs.keys()]));
+    const [first] = this.jobs.values();
+    const job = ticket ? this.jobs.get(ticket) ?? first : first;
     if (!job) {
       if (ticket) return this.reply("No running turn to steer; assign a ticket instead.", ticket);
       const idle = this.runIdleTurn(body);
@@ -966,15 +1087,17 @@ class Worker {
   }
 
   private async runIdleTurn(body: string) {
+    const { session } = this.primary;
     clearTimeout(this.idleExpiry);
     try {
       await this.modelDiscovery;
       while (!this.stopping && this.pendingModelPush) await this.pendingModelPush;
-      const { params } = this.session.resolveModel(this.modelCatalog, this.modelOverride);
-      const turn = await this.session.startTurn(null, body, this.options.cwd, params, () => this.stopping || !!this.ended);
+      const { params } = session.resolveModel(this.modelCatalog, this.modelOverride);
+      const startedAt = Date.now();
+      const turn = await session.startTurn(null, body, this.options.cwd, params, () => this.stopping || !!this.ended);
       if (turn && !this.stopping && !this.ended) {
-        const outcome = await this.session.finishTurn(this.options.timeout);
-        this.onOutcome?.(outcome);
+        const outcome = await session.finishTurn(this.options.timeout);
+        this.usageOutcome(outcome, startedAt);
         if (!this.stopping && !this.ended) await this.reply(outcome.result);
       }
     } catch (error) {
@@ -983,38 +1106,47 @@ class Worker {
       }
     } finally {
       if (!this.options.reuseThread && !this.stopping && !this.ended) {
-        const thread = this.session.threadId;
-        this.idleExpiry = setTimeout(() => { void this.session.dropThread(thread); }, IDLE_CHAT_MS);
+        const thread = session.threadId;
+        this.idleExpiry = setTimeout(() => { void session.dropThread(thread); }, IDLE_CHAT_MS);
         this.idleExpiry.unref();
       }
     }
   }
 
-  /** Operator stop: interrupt the turn, or skip it if it has not started; processQueue reports and confirms. */
+  /** Operator stop: interrupt the turn, or skip it if it has not started; runClaimed reports and confirms. */
   private async onStop(ticket: string) {
-    const job = this.job;
-    if (job?.id !== ticket) {
+    const job = this.jobs.get(ticket);
+    if (!job) {
       await this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
       return;
     }
     if (job.stop) return;
     job.stop = true;
     job.files?.stop();
-    this.ask?.end();
+    job.lane?.ask.end();
     job.stopRequest.abort();
   }
 
   /** A late answer (Goal 12 ask_master) goes into the ticket's running turn as a steer: true when it was steered. */
   private async lateAnswer(ticket: string, text: string): Promise<boolean> {
-    try { return this.job?.id === ticket && !this.job.stop && this.session.activeTicket === ticket && await this.session.steer(text); }
+    const job = this.jobs.get(ticket), session = job?.lane?.session;
+    try { return job !== undefined && !job.stop && session?.activeTicket === ticket && await session.steer(text); }
     catch { return false; }
   }
 
-  /** Runs chat and stop handling one at a time, in arrival order. */
-  private serialize(task: () => Promise<void>) {
-    this.chat = this.chat.then(task).catch(error => {
+  /** The desk of the answer's ticket, or the one that delivered it before; otherwise one that reports it as attached. */
+  private deskFor(event: Record<string, unknown>): AskDesk {
+    const lane = typeof event.ticket_id === "string" ? this.jobs.get(event.ticket_id)?.lane : undefined;
+    return lane?.ask.desk ?? (this.pastDesks.find(desk => desk.deliveredHow(String(event.question_id))) ?? this.primary.ask.desk);
+  }
+
+  /** Runs chat and stop handling one at a time, in arrival order; with several lanes, so per ticket. */
+  private serialize(task: () => Promise<void>, ticket?: string) {
+    const key = this.options.parallel > 1 && ticket || "";
+    const chat = (this.chats.get(key) ?? Promise.resolve()).then(task).catch(error => {
       if (!this.signal.aborted) report(`Operator request: ${error instanceof Error ? error.message : "failed"}`);
-    });
+    }).finally(() => { if (this.chats.get(key) === chat) this.chats.delete(key); });
+    this.chats.set(key, chat);
   }
 
   private consumeControl(event: Record<string, unknown>) {
@@ -1034,11 +1166,11 @@ class Worker {
       if (!ticket && (source === "Coordinator" || event.ticket_id != null)) return;
       const body = source === "Coordinator" ? coordinatorSteer(event, ticket!, event.body) : event.body;
       report(`${source} message ${messageId}${ticket ? ` about ticket ${ticket}` : ""}`);
-      this.serialize(() => this.onMessage(body, ticket));
+      this.serialize(() => this.onMessage(body, ticket), ticket);
     } else if (typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);
-      this.serialize(() => this.onStop(ticket));
+      this.serialize(() => this.onStop(ticket), ticket);
     }
   }
 
@@ -1050,14 +1182,15 @@ class Worker {
       if (typeof event.request_id === "string") this.onUsageRefresh?.();
       return;
     }
-    // After the App Server dies the worker accepts no new ticket or operator work.
-    if (!this.session.alive) return;
+    // After the first App Server dies the worker accepts no new ticket or operator work, but the tickets in
+    // other lanes run to their end (see fail) and stay reachable.
+    if (!this.primary.session.alive && !(this.othersRun() && ["message", "stop", "answer"].includes(String(event.kind)))) return;
     if (event.kind === "model_config") {
       this.applyModelPush(event);
       return;
     }
     if (event.kind === "answer") {
-      void this.ask?.answer(event).catch(() => {});
+      void this.deskFor(event).answer(event).catch(() => {});
       return;
     }
     if (event.kind === "message" || event.kind === "stop") {
@@ -1065,17 +1198,15 @@ class Worker {
       return;
     }
     if (event.worker !== this.options.actor || typeof event.id !== "string"
-        || !ticketId.test(event.id) || this.pending.has(event.id)) return;
+        || !ticketId.test(event.id) || this.scheduler.has(event.id)) return;
     if (event.kind === "recover") {
       report(`Ticket ${event.id} was already claimed. Inspect the previous run before retrying.`);
     } else if (event.kind === "assigned") {
-      if (this.queue.length >= 128) {
+      if (this.scheduler.queued >= 128) {
         ws.close(1013, "Reconnect to replay queued events");
         return;
       }
-      this.pending.add(event.id);
-      this.queue.push(event.id);
-      this.processing ??= this.processQueue().finally(() => { this.processing = undefined; });
+      this.scheduler.add(event.id);
     }
   }
 
@@ -1158,8 +1289,8 @@ class Worker {
 
   /**
    * The broker ended this session: after a reset (close 4000) or when it rejects the session as
-   * pinned out (409). Nothing reconnects, retries or calls the broker again. A running turn is
-   * interrupted and its ticket is left to the broker. Then the worker stops with a distinct exit code.
+   * pinned out (409). Nothing reconnects, retries or calls the broker again. Running turns are
+   * interrupted and their tickets are left to the broker. Then the worker stops with a distinct exit code.
    */
   private endSession(kind: SessionEnd, detail?: string) {
     if (this.ended) return;
@@ -1170,16 +1301,24 @@ class Worker {
     report(kind === "reset"
       ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
       : `${detail ?? `${this.options.actor} is ${PINNED}`}. Not retrying; reset the session from the dashboard, then restart the worker.`);
-    this.queue.length = 0;
-    const job = this.job;
-    if (job) {
-      job.ended = kind;
+    for (const job of this.jobs.values()) job.ended = kind;
+    void this.stopSessions();
+    void this.fail();
+  }
+
+  /** Ends all App Servers, and with them every running turn. */
+  private async stopSessions() {
+    this.scheduler.clear();
+    const lanes = new Set([this.primary]);
+    for (const job of this.jobs.values()) {
       job.stop = true;
       job.files?.stop();
+      if (job.lane) lanes.add(job.lane);
+      else job.stopRequest.abort();
     }
-    this.ask?.end();
-    void this.session.stop();
-    void this.fail();
+    for (const { ask } of lanes) ask.end();
+    const closed = await Promise.allSettled([...lanes].map(({ session }) => session.stop()));
+    if (closed.some(({ status }) => status === "rejected")) report("Could not close the Codex App Server cleanly.");
   }
 
   /** True when the broker answered ok. */
@@ -1224,23 +1363,18 @@ class Worker {
 
   private async shutdown() {
     this.stopping = true;
-    const completing = this.waitingForSessionRecord ? this.processing : undefined;
+    // With several lanes a ticket may be reporting its result right now, however short that takes.
+    const completing = this.waitingForSessionRecord > 0 || this.options.parallel > 1 ? this.scheduler.settled() : undefined;
     this.sessionRecordStop.abort();
-    this.queue.length = 0;
     clearTimeout(this.idleExpiry);
     this.tokens.stop();
-    const job = this.job;
-    if (job) {
-      job.stop = true;
-      job.files?.stop();
-    }
-    this.ask?.end();
+    const jobs = [...this.jobs.values()];
     try {
-      try { await this.session.stop(); } catch { report("Could not close the Codex App Server cleanly."); }
-      if (job) {
+      await this.stopSessions();
+      await Promise.allSettled(jobs.map(async job => {
         const fileResult = await job.files?.finish();
         await this.finish(job.id, "failed", fileResult?.error ?? "worker stopped", undefined, job.continuation);
-      }
+      }));
       if (completing) {
         const limit = new AbortController();
         try {
@@ -1255,11 +1389,22 @@ class Worker {
     }
   }
 
-  /** The App Server died: report the running ticket if possible, then stop the worker. */
+  /** Whether tickets run in App Servers of their own. */
+  private othersRun() { return [...this.jobs.values()].some(job => job.lane !== this.primary); }
+
+  /**
+   * The first App Server died, or the session ended: report what can be reported, then stop the worker. Tickets
+   * with an App Server of their own are not hit by the first one's death and finish before the worker exits.
+   */
   async fail() {
     this.crashed = true;
-    this.queue.length = 0;
-    const settled = Promise.allSettled([this.processing, this.chat]);
+    this.scheduler.clear();
+    if (!this.ended && !this.stopping && this.othersRun()) {
+      report("Claiming no more tickets; the worker exits when the tickets in its other lanes have ended.");
+      const { signal } = this.sessionRecordStop;
+      await Promise.race([this.scheduler.settled(), new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
+    }
+    const settled = Promise.allSettled([this.scheduler.settled(), ...this.chats.values()]);
     const limit = new AbortController();
     await Promise.race([settled, sleep(20000, undefined, { signal: limit.signal }).catch(() => {})]);
     limit.abort();
@@ -1281,8 +1426,9 @@ class Worker {
     } finally {
       await this.shutdownTask;
       clearTimeout(this.idleExpiry);
-      await this.processing;
-      await this.chat;
+      this.scheduler.clear();
+      await this.scheduler.settled();
+      await Promise.all(this.chats.values());
     }
   }
 }
@@ -1367,24 +1513,21 @@ try {
     const ask = new AskHub(options);
     try {
       const coordinator = await checkWorkerRole(options, abort.signal);
-      session = await CodexSession.start({ command: options.codex, cwd: options.cwd, threadFile: options.threadFile, log: report,
-        reuseThread: options.reuseThread, rpcTimeout: options.rpcTimeout, sandbox: options.sandbox,
-        autoCompactLimit: options.autoCompactLimit, signal: abort.signal, tools: ask.tools, containment: options.containment, bwrap: options.bwrap });
+      session = await CodexSession.start({ ...sessionOptions(options, ask), signal: abort.signal });
       report(`ask_master path: ${session.askPath}`);
       const running = session;
-      const worker = new Worker(options, session, abort.signal, coordinator, ask);
+      const worker = new Worker(options, { ask, session }, abort.signal, coordinator);
       worker.startNotice = containmentWarning(options.containment, options.actor, "Codex");
       // Usage reporting shares the App Server session and never affects ticket handling.
       const usage = new UsageReporter(running, { post: body => worker.postUsage(body), log: report,
         pollMs: options.usagePoll, heartbeatMs: options.usageHeartbeat, check: () => accountAnswers(options.codex) });
       running.onRateLimits = params => usage.updated(params);
-      worker.onFirstConnect = () => usage.start();
-      worker.onUsageRefresh = () => usage.refresh();
-      // Out of credits, billing or quota: report blocked at once; a completed turn clears it.
-      worker.onOutcome = outcome => {
-        if (outcome.failure) usage.turnFailed(outcome.failure.message, outcome.failure.codexErrorInfo);
-        else if (outcome.completed) usage.turnCompleted();
+      worker.usage = usage;
+      worker.onFirstConnect = () => {
+        usage.start();
+        if (worker.breaker.message) usage.startsFailing(worker.breaker.message);
       };
+      worker.onUsageRefresh = () => usage.refresh();
       abort.signal.addEventListener("abort", () => usage.stop(), { once: true });
       let crashed = false;
       session.exited.then(error => {
