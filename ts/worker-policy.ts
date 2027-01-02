@@ -98,3 +98,7 @@ export function workerRoleRefusal(actor: string, me: Record<string, unknown> | u
   return typeof me.role === "string" && /^[a-z]{1,20}$/.test(me.role)
     ? `${actor} has role ${me.role} at the broker, not worker` : `${actor} has no worker role at the broker`;
 }
+
+/** The sentence a session gets when its worker has more than one lane. */
+export const PARALLEL_POLICY = "Other tickets may run on this machine and in this working directory at the same time: "
+  + "work in your own git worktree, clean up only what you created (never stop processes or delete files of others), and use free ports.";

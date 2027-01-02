@@ -54,6 +54,7 @@ import { accountLabel, fileAccount } from "./account";
 import { AskBridge, AskDesk, AskRefused, LATE_ANSWER_PREFIX, RELAY_TIMEOUT_MS, askRefusal } from "./ask-bridge";
 import { DEFAULT_COORDINATOR, actorId, isObject, RequestError } from "./auth";
 import { acceptsMessage, coordinatorSteer, workerRoleRefusal } from "./worker-policy";
+import { cleanMessage } from "./codex-usage";
 import { ClaudeProcess, ClaudeUsage, DEFAULT_AUTOCOMPACT_WINDOW, MAX_AUTOCOMPACT_WINDOW, MIN_AUTOCOMPACT_WINDOW, isStubReport, isWaitingResult, type Exit, type ModelOption, RESUME_INIT_MS, type Totals, type TurnResult, addTotals,
   claudeModels, continueOf, freshContinuePrompt, headlessArgs, prepareClaudeHome, remainderEvents, resumableSession, resumedPrompt,
   subagentReport, CallTokens, validateClaudeExtraArgs, watchResume } from "./claude-headless";
@@ -61,12 +62,13 @@ import { EXIT_SANDBOX_UNAVAILABLE, SANDBOX_USAGE, type SandboxPaths, type Sandbo
   sandboxEnabled, sandboxLayout, sandboxOptions, sessionEnvAllow, within } from "./claude-sandbox";
 import { probeClaudeQuota, type ProbeOptions, probeOptions } from "./claude-quota-probe";
 import { DEFAULT_QUOTA_TTL_MINUTES } from "./gemini-usage";
+import { LaneScheduler, StartBreaker, laneSettings, type LaneSettings, readTickets, resourceGuard, severalRunning } from "./lanes";
 import { ProcTree } from "./proc-tree";
 import { type Billing, TokenQueue } from "./token-queue";
 import { sanitizeResultText } from "./result-text";
 import { TicketFilesSync } from "./ticket-files-sync";
 
-export type Options = {
+export type Options = LaneSettings & {
   actor: string;
   broker: URL;
   socket?: string;
@@ -173,7 +175,13 @@ type Ask = {
   ticket: string;
   closed: boolean;
 };
+/** A running ticket: everything that is its own. Nothing of one ticket lives in a field of the Worker. */
 type Job = { files?: TicketFilesSync; id: string; process?: ClaudeSession; stop: boolean; timedOut: boolean; ended?: SessionEnd; ask?: Ask;
+  /** Its lane (0..parallel-1), which names its AskDesk. */
+  lane: number;
+  /** For the StartBreaker: when its first session was spawned, and whether any session of it has said anything. */
+  spawnedAt?: number;
+  output?: boolean;
   /** A due warning waits for a pending resume or its fallback. */
   resuming?: boolean;
   warningDue?: boolean;
@@ -181,6 +189,8 @@ type Job = { files?: TicketFilesSync; id: string; process?: ClaudeSession; stop:
   warned?: boolean;
   /** Goal 15: set while a failed resume is replaced by a fresh session; operator messages wait here for it. */
   switching?: string[] };
+/** A claim_task answer for a ticket that is now this worker's. */
+type Claim = { body: string; run?: unknown; filesIn?: unknown };
 /** What a session starts with: model and effort (null: Claude Code's own default) and whether a ticket's run set them. */
 type SessionModel = { model: string | null; effort: string | null; override: boolean };
 type Chat = { process: ClaudeSession; timer?: ReturnType<typeof setTimeout> };
@@ -379,6 +389,7 @@ function config(): Options | undefined {
     "chat-idle": { type: "string", default: "1800" },
     "stop-grace": { type: "string", default: "5" },
     "usage-heartbeat": { type: "string", default: "900" },
+    parallel: { type: "string", default: env.TICKET_PARALLEL },
     "claude-arg": { type: "string", multiple: true },
     ...sandboxOptions,
     help: { type: "boolean" },
@@ -386,7 +397,7 @@ function config(): Options | undefined {
   if (values.help) {
     console.log("Usage: bun ts/claude-worker.ts --actor ID --cwd PROJECT [--broker URL] [--token-file PATH] [--socket PATH] "
       + "[--claude COMMAND] [--timeout SECONDS] [--chat-idle SECONDS] [--stop-grace SECONDS] [--state-dir DIR] [--claude-home DIR] "
-      + `[--usage-heartbeat SECONDS] [--claude-arg ARG ...] ${SANDBOX_USAGE}\n`
+      + `[--usage-heartbeat SECONDS] [--parallel 1..4] [--claude-arg ARG ...] ${SANDBOX_USAGE}\n`
       + "Claude Code authenticates with CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY) from the environment.\n"
       + "Sessions run in a bubblewrap sandbox; --no-sandbox or TICKET_CLAUDE_SANDBOX=off runs them without it.");
     return;
@@ -425,6 +436,7 @@ function config(): Options | undefined {
   if (!Number.isFinite(backgroundIdle) || backgroundIdle < 1000 || backgroundIdle > 600_000) {
     throw new Error("TICKET_CLAUDE_BACKGROUND_IDLE_SECONDS must be 1..600 seconds");
   }
+  const lanes = laneSettings(values.parallel, env);
   const ttl = Number(env.TICKET_CLAUDE_QUOTA_TTL_MINUTES ?? DEFAULT_QUOTA_TTL_MINUTES);
   if (!Number.isFinite(ttl) || ttl <= 0 || ttl > 7 * 1440) throw new Error("TICKET_CLAUDE_QUOTA_TTL_MINUTES must be 1..10080 minutes");
   // token-diet td-1: the context size at which a session compacts (settings.json autoCompactWindow); empty or unset: 150000.
@@ -441,22 +453,23 @@ function config(): Options | undefined {
     account: env.TICKET_ACCOUNT ? accountLabel(env.TICKET_ACCOUNT) : fileAccount(env, actor, report),
     chatIdle: seconds("chat-idle", values["chat-idle"], 86400), grace: seconds("stop-grace", values["stop-grace"], 60),
     usageHeartbeat: seconds("usage-heartbeat", values["usage-heartbeat"], 86400), quotaTtl: ttl * 60_000, probe: probeOptions(env),
-    extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit, backgroundIdle };
+    extra, bun: process.execPath, relay: join(import.meta.dir, "ask-relay.ts"), resumeInit, backgroundIdle, ...lanes };
 }
 
 /** The least time between two usage probes (Refresh, quota errors). */
 const PROBE_GAP_MS = 20_000;
 
 export class Worker {
-  private queue: string[] = [];
-  private pending = new Set<string>();
-  private processing?: Promise<void>;
+  /** The tickets assigned and not yet started, and the lanes they start in (ts/lanes.ts). */
+  private readonly scheduler: LaneScheduler<Claim>;
+  private readonly breaker: StartBreaker;
   private serial: Promise<void> = Promise.resolve();
   private seenMessages = new Set<string>();
-  private job?: Job;
+  /** The running tickets by ID. A ticket leaves before it is reported, so that nothing is delivered to it any more. */
+  private readonly jobs = new Map<string, Job>();
   private chat?: Chat;
   private ended?: SessionEnd;
-  /** Set on SIGTERM/SIGINT: claim nothing more, finish the running ticket as "worker stopped". */
+  /** Set on SIGTERM/SIGINT: claim nothing more, finish the running tickets as "worker stopped". */
   private stopping = false;
   /** Goal 15: each ticket's set_session attempt still in flight (recordSession), awaited briefly before its finish_task. */
   private sessionRecords = new Map<string, Promise<unknown>>();
@@ -501,6 +514,25 @@ export class Worker {
       state: { path: join(options.stateDir, `${options.actor}.claude-worker`), actor: options.actor, account: options.account },
       authorize: () => ({ headers: this.headers() }),
       onPinned: () => this.endSession("pinned"),
+    });
+    this.desks = Array.from({ length: options.parallel }, () => this.newDesk());
+    this.breaker = new StartBreaker(message => {
+      report(message ?? "A ticket's session works again; claiming tickets as usual.");
+      this.usage.startsFailing(message);
+      this.reportUsage(true);
+      this.scheduler.wake();
+    });
+    this.scheduler = new LaneScheduler<Claim>({
+      lanes: options.parallel, startSpacing: options.startSpacing, breaker: this.breaker, log: report,
+      claim: id => this.claim(id), run: (id, claim, lane) => this.runClaimed(id, claim, lane),
+      closed: () => this.stopping || this.ended !== undefined || this.signal.aborted, quiet: () => this.signal.aborted,
+      tickets: wanted => readTickets(args => this.operation("list_tasks", args, true), wanted),
+      guard: () => resourceGuard(options.minFreeMb, this.usage.windows),
+      blocked: () => {
+        if (this.usage.expire()) this.reportUsage(true);
+        // A billing block ends only with a turn that works (ClaudeUsage).
+        return !this.usage.blocked ? undefined : this.usage.clearsAt === undefined ? "try" : "wait";
+      },
     });
   }
 
@@ -690,7 +722,8 @@ export class Worker {
     // sessionId also keys the process tree, the ask directory and the token events; a resumed session keeps a fresh
     // one for them, so its events never collide with those of the run it resumes.
     const args = headlessArgs({ sessionId, model: spec.model, effort: spec.effort, extra: this.options.extra,
-      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}), ...(resume !== undefined ? { resume } : {}) });
+      ...(ask ? { mcpConfig: askMcpConfig(this.options, ask) } : {}), ...(resume !== undefined ? { resume } : {}),
+      parallel: this.options.parallel > 1 });
     const spawn = sessionCommand(this.options, args, this.env, ask?.dir);
     if (!this.options.sandbox.enabled) {
       report(`WARNING: Claude session ${sessionId} runs WITHOUT the sandbox (${switchName(this.options.sandbox)}): it sees the whole home directory.`);
@@ -800,9 +833,10 @@ export class Worker {
    * A fresh session records its ID after spawn. A resumed session records its ID on matching init
    * and keeps the messages it receives for possible replay. Throws if the sandbox cannot start.
    */
-  private startTicketSession(id: string, spec: SessionModel, sessionId: string, wait: BackgroundWait, ask?: AskBridge,
-                             resume?: string): ClaudeSession {
-    const process = this.startSession(id, spec, sessionId, ask, resume);
+  private startTicketSession(job: Job, spec: SessionModel, sessionId: string, wait: BackgroundWait, resume?: string): ClaudeSession {
+    const { id } = job;
+    job.spawnedAt ??= performance.now();
+    const process = this.startSession(id, spec, sessionId, job.ask?.bridge, resume);
     if (resume === undefined) this.recordSession(id, sessionId);
     else process.sent = [];
     // A turn's result ends the ticket once nothing more is queued: closing stdin lets Claude Code
@@ -818,6 +852,11 @@ export class Worker {
     // Goal 19's rules are untouched: nothing of this runs once the warning is sent or a stop began.
     process.onLine = (original => (line: Record<string, unknown>) => {
       original?.(line);
+      // The CLI's own system lines (init) come before the model said anything.
+      if (!job.output && line.type !== "system") {
+        job.output = true;
+        this.breaker.worked();
+      }
       if (process.held === undefined || process.completed) return;
       // Only the main session's lines start a turn: a subagent's (parent_tool_use_id set) never ends with a counted result.
       // Goal 22 #34: a parent-tagged init is a subagent's too, not turn activity.
@@ -922,10 +961,10 @@ export class Worker {
   }
 
   /** Runs one ticket in its own session and reports it; run is the claim answer's (Goal 12; absent from older brokers). */
-  private async runTicket(id: string, body: string, run?: unknown, filesIn?: unknown) {
+  private async runTicket(id: string, lane: number, body: string, run?: unknown, filesIn?: unknown) {
     const startedAt = Date.now();
-    const job: Job = { id, stop: false, timedOut: false };
-    this.job = job;
+    const job: Job = { id, lane, stop: this.stopping || this.ended !== undefined, timedOut: false, ended: this.ended };
+    this.jobs.set(id, job);
     this.dropChat("a ticket started");
     const spec = ticketSessionModel(run, this.desired, this.models);
     if (spec.ignored.length) report(`Ticket ${id}: ignoring the broker's ${spec.ignored.join(" and ")} for this ticket; using the default`);
@@ -946,17 +985,17 @@ export class Worker {
       files.stop();
       if (!job.stop) {
         await files.finish();
-        this.job = undefined;
+        this.jobs.delete(id);
         await this.finish(id, "failed", `Could not prepare ticket files: ${(error as Error).message}`);
         return;
       }
     }
-    if (!job.stop) job.ask = await this.openAsk(id, sessionId, startedAt);
+    if (!job.stop) job.ask = await this.openAsk(job, sessionId, startedAt);
     if (job.stop) {
       // Stopped (or the worker's session ended) while the ask bridge was set up: no session was started.
       await this.closeAsk(job);
       await files.finish();
-      this.job = undefined;
+      this.jobs.delete(id);
       if (job.ended) report(`Ticket ${id} not reported: this worker's session ${job.ended === "reset" ? "was reset" : "is pinned out"}`);
       else if (this.stopping) await this.finish(id, "failed", STOPPED, undefined, cont && { how: "fresh", note: "Stopped before any session started." });
       else {
@@ -968,8 +1007,9 @@ export class Worker {
     const sandboxFailed = async (error: unknown, after?: Continued) => {
       await this.closeAsk(job);
       const fileResult = await files.finish();
-      this.job = undefined;
+      this.jobs.delete(id);
       const reason = error instanceof Error ? error.message : "error";
+      if (!job.stop) this.breaker.ended({ ms: 0, output: job.output === true, detail: cleanMessage(reason, this.env) });
       report(`Ticket ${id}: cannot start the sandboxed session: ${reason}`);
       if (after) {
         // The resume ran (and failed); its fallback could not start.
@@ -985,7 +1025,7 @@ export class Worker {
     const wait: BackgroundWait = { over: false, followedUp: false };
     let process: ClaudeSession;
     try {
-      process = this.startTicketSession(id, spec, sessionId, wait, job.ask?.bridge, resume);
+      process = this.startTicketSession(job, spec, sessionId, wait, resume);
     } catch (error) {
       await sandboxFailed(error);
       return;
@@ -1013,6 +1053,7 @@ export class Worker {
       this.softWarn(job);
     }, softWarningAfter(this.options.timeout) * 1000);
     let exit;
+    let ranFor = 0;
     try {
       const failed = resumed && await resumed;
       if (resumed && failed === null) {
@@ -1036,7 +1077,7 @@ export class Worker {
         if (!job.stop && !job.timedOut) {
           let fresh: ClaudeSession;
           try {
-            fresh = this.startTicketSession(id, spec, randomUUID(), wait, job.ask?.bridge);
+            fresh = this.startTicketSession(job, spec, randomUUID(), wait);
           } catch (error) {
             clearTimeout(timer);
             await sandboxFailed(error, continued);
@@ -1060,6 +1101,7 @@ export class Worker {
       job.resuming = false;
       this.softWarn(job);
       exit = await process.exited;
+      ranFor = performance.now() - job.spawnedAt!;
     } finally { clearTimeout(timer); clearTimeout(warning); await process.cleanup(); await this.closeAsk(job); }
     if (!job.ended && (job.stop || job.timedOut)) {
       await Promise.all([failedResume?.drainResults(), process.drainResults()]);
@@ -1069,7 +1111,10 @@ export class Worker {
     }
     clearTimeout(process.idleTimer);
     const fileResult = await files.finish();
-    this.job = undefined;
+    this.jobs.delete(id);
+    const lastError = process.results.length ? undefined : await process.errors.lastLine(this.env);
+    // A session the worker ended itself says nothing about whether sessions start.
+    if (!job.stop && !job.timedOut) this.breaker.ended({ ms: ranFor, output: job.output === true, detail: lastError });
     const interruptionResults = () => failedResume ? [...failedResume.results, ...process.results] : process.results;
     // Goal 19: once the ticket's final success result is in, later results (the warning's turn, cancellation) never count.
     const ownResults = process.finalCount !== undefined ? process.results.slice(0, process.finalCount) : process.results;
@@ -1119,35 +1164,33 @@ export class Worker {
       await this.finish(id, "failed", ticketResult(ownResults, error), ran, continued, "an error result");
     } else {
       await this.finish(id, "failed", `Claude Code exited (${exitText}) without a result. `
-        + "Inspect the workspace before retrying.", ran, continued, `exit ${exitText} without a result`);
+        + `${lastError ? `Last error output: ${lastError} ` : ""}Inspect the workspace before retrying.`, ran, continued, `exit ${exitText} without a result`);
     }
   }
 
-  private async processQueue() {
-    while (this.queue.length && !this.signal.aborted && !this.stopping && !this.ended) {
-      const id = this.queue.shift()!;
-      try {
-        const claim = await this.operation("claim_task", { id });
-        if (claim.claimed_now !== true || typeof claim.body !== "string") {
-          report(`Ticket ${id} was already claimed or finished`);
-          continue;
-        }
-        if (this.ended) break;
-        if (this.stopping) {
-          await this.finish(id, "failed", STOPPED, undefined, continueOf(claim.run) && { how: "fresh", note: "Stopped before any session started." });
-          break;
-        }
-        await this.runTicket(id, claim.body, claim.run, claim.files_in);
-      } catch (error) {
-        if (this.signal.aborted) break;
-        report(`Ticket ${id}: ${error instanceof Error ? error.message : "worker error"}`);
-      } finally {
-        if (this.job?.id === id && this.job.files) {
-          this.job.files.stop();
-          await this.job.files.finish();
-          this.job = undefined;
-        }
-        this.pending.delete(id);
+  /** Claims a ticket for the scheduler; undefined when there is nothing to run. */
+  private async claim(id: string): Promise<Claim | undefined> {
+    const claim = await this.operation("claim_task", { id });
+    if (claim.claimed_now !== true || typeof claim.body !== "string") {
+      report(`Ticket ${id} was already claimed or finished`);
+      return;
+    }
+    if (this.ended) return;
+    if (this.stopping) {
+      await this.finish(id, "failed", STOPPED, undefined, continueOf(claim.run) && { how: "fresh", note: "Stopped before any session started." });
+      return;
+    }
+    return { body: claim.body, run: claim.run, filesIn: claim.files_in };
+  }
+
+  private async runClaimed(id: string, { body, run, filesIn }: Claim, lane: number) {
+    try { await this.runTicket(id, lane, body, run, filesIn); }
+    finally {
+      const job = this.jobs.get(id);
+      if (job) {
+        job.files?.stop();
+        await job.files?.finish();
+        this.jobs.delete(id);
       }
     }
   }
@@ -1155,27 +1198,43 @@ export class Worker {
   // ---------- ask_master (Goal 12) ----------
 
   /**
-   * The worker's ask_master state (ts/ask-bridge.ts, shared with the Codex worker): the running ticket's questions,
-   * the answer pushes and their question_delivered reports. A late answer goes to the still-running ticket session
-   * as a user message.
+   * The worker's ask_master state (ts/ask-bridge.ts, shared with the Codex worker), one desk per lane: the running
+   * ticket's questions, the answer pushes and their question_delivered reports. A late answer goes to the
+   * still-running ticket session as a user message.
    */
-  private readonly desk = new AskDesk({ log: report,
-    askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
-    delivered: payload => this.operation("question_delivered", payload),
-    inject: (ticket, text) => {
-      const job = this.job;
-      return job?.id === ticket && !job.stop && !job.timedOut && job.ask?.closed !== true && job.process?.send(text) === true;
-    } });
+  private readonly desks: AskDesk[];
+
+  private newDesk() {
+    return new AskDesk({
+      log: report,
+      askMaster: payload => this.operation("ask_master", payload, true, askRefusal),
+      delivered: payload => this.operation("question_delivered", payload),
+      inject: (ticket, text) => {
+        const job = this.jobs.get(ticket);
+        return job !== undefined && !job.stop && !job.timedOut && job.ask?.closed !== true && job.process?.send(text) === true;
+      },
+    });
+  }
+
+  /**
+   * An answer goes to the desk of its ticket's lane. Without a running ticket it goes to the desk that delivered it
+   * before (a replay, known by its question) or to the first one, which reports it as attached.
+   */
+  private deskFor(event: Record<string, unknown>): AskDesk {
+    const job = typeof event.ticket_id === "string" ? this.jobs.get(event.ticket_id) : undefined;
+    return job ? this.desks[job.lane]! : this.desks.find(desk => desk.deliveredHow(String(event.question_id))) ?? this.desks[0]!;
+  }
 
   /**
    * The ticket session's ask bridge, listening and running the ticket (its ID, timeout and start). When it
    * cannot be set up, the session runs without ask_master (logged): the tool is an aid, not a requirement.
    */
-  private async openAsk(ticket: string, sessionId: string, startedAt: number): Promise<Ask | undefined> {
+  private async openAsk({ id: ticket, lane }: Job, sessionId: string, startedAt: number): Promise<Ask | undefined> {
     let bridge: AskBridge | undefined;
-    this.desk.begin(ticket);
+    const desk = this.desks[lane]!;
+    desk.begin(ticket);
     try {
-      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId), ...this.desk.callbacks,
+      bridge = new AskBridge({ stateDir: resolve(this.options.stateDir), session: askSessionName(sessionId), ...desk.callbacks,
         ciStatus: args => this.operation("ci_status", args, true),
         searchTickets: args => this.operation("search_tickets", args, true) });
       await bridge.listen();
@@ -1190,7 +1249,7 @@ export class Worker {
 
   /** The ticket is over: wake any waiting call, stop the bridge and remove its socket directory. */
   private async closeAsk(job: Job) {
-    this.desk.end();
+    this.desks[job.lane]!.end();
     const state = job.ask;
     if (!state || state.closed) return;
     state.closed = true;
@@ -1204,7 +1263,7 @@ export class Worker {
    * Never twice, never once the ticket is stopping, timed out, switching sessions or its turn has ended.
    */
   private softWarn(job: Job) {
-    if (!job.warningDue || job.resuming || job.warned || this.job !== job) return;
+    if (!job.warningDue || job.resuming || job.warned || this.jobs.get(job.id) !== job) return;
     job.warned = true;
     const process = job.process;
     if (job.stop || job.timedOut || !process || process.completed || !process.accepting) {
@@ -1236,7 +1295,7 @@ export class Worker {
    */
   private endBackgroundWait(job: Job): boolean {
     const process = job.process;
-    if (this.job !== job || !process || process.held === undefined || process.completed || job.stop || job.timedOut) return false;
+    if (this.jobs.get(job.id) !== job || !process || process.held === undefined || process.completed || job.stop || job.timedOut) return false;
     // The held (first success) result is the floor: at the deadline the ticket is done on it. A turn still running keeps
     // stdin open, so its result can still be joined (the late-result path); a stall ends at the hard timeout as done.
     this.completeHeld(job.id, process, "the deadline margin is reached", process.turnRunning);
@@ -1269,10 +1328,15 @@ export class Worker {
     report(`Chat session dropped: ${why}`);
   }
 
+  /**
+   * A chat message: to the ticket it names; without one, to the running ticket when there is exactly one (as with one
+   * lane). With several running the worker does not guess: it answers which ones run.
+   */
   private async onMessage(body: string, ticket: string | undefined, messageId: string, source: "Operator" | "Coordinator") {
-    const job = this.job;
-    if (job) {
-      if (ticket && ticket !== job.id) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
+    if (this.jobs.size) {
+      if (!ticket && this.jobs.size > 1) return this.reply(severalRunning([...this.jobs.keys()]));
+      const job = ticket ? this.jobs.get(ticket) : [...this.jobs.values()][0]!;
+      if (!job) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to deliver.`, ticket);
       if (job.stop) return this.reply(`Ticket ${job.id} is being stopped; message not delivered.`, job.id);
       if (job.switching) {
         job.switching.push(body);
@@ -1313,8 +1377,8 @@ export class Worker {
   }
 
   private async onStop(ticket: string) {
-    const job = this.job;
-    if (job?.id !== ticket) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
+    const job = this.jobs.get(ticket);
+    if (!job) return this.reply(`Ticket ${ticket} is not running on this worker; nothing to stop.`, ticket);
     if (job.stop) return;
     job.stop = true;
     job.files?.stop();
@@ -1338,7 +1402,7 @@ export class Worker {
       return void this.probeUsage();
     }
     if (event.kind === "model_config") return this.applyModelPush(event);
-    if (event.kind === "answer") return void this.desk.answer(event).catch(() => {});
+    if (event.kind === "answer") return void this.deskFor(event).answer(event).catch(() => {});
     if (event.kind === "stop" && typeof event.ticket_id === "string" && ticketId.test(event.ticket_id)) {
       const ticket = event.ticket_id;
       report(`Operator asked to stop ticket ${ticket}`);
@@ -1362,14 +1426,12 @@ export class Worker {
       this.serialize(() => this.onMessage(body, ticket, messageId, source));
       return;
     }
-    if (event.worker !== this.options.actor || typeof event.id !== "string" || !ticketId.test(event.id) || this.pending.has(event.id)) return;
+    if (event.worker !== this.options.actor || typeof event.id !== "string" || !ticketId.test(event.id) || this.scheduler.has(event.id)) return;
     if (event.kind === "recover") {
       report(`Ticket ${event.id} was already claimed by an earlier session. Inspect its workspace before retrying.`);
     } else if (event.kind === "assigned" && !this.stopping) {
-      if (this.queue.length >= 128) return ws.close(1013, "Reconnect to replay queued events");
-      this.pending.add(event.id);
-      this.queue.push(event.id);
-      this.processing ??= this.processQueue().finally(() => { this.processing = undefined; });
+      if (this.scheduler.queued >= 128) return ws.close(1013, "Reconnect to replay queued events");
+      this.scheduler.add(event.id);
     }
   }
 
@@ -1440,28 +1502,33 @@ export class Worker {
     report(kind === "reset"
       ? "Session was reset by the operator. Not reconnecting; restart the worker to pin a new session."
       : `${detail ?? `${this.options.actor} is ${PINNED}`}. Not retrying; reset the session from the dashboard, then restart the worker.`);
-    this.queue.length = 0;
-    if (this.job) {
-      this.job.ended = kind;
-      this.job.stop = true;
-      this.job.files?.stop();
-      this.job.ask?.bridge.endJob();
-      void this.job.process?.stop(this.options.grace);
-    }
+    this.scheduler.clear();
+    for (const job of this.jobs.values()) job.ended = kind;
+    this.stopJobs();
     this.dropChat("the session ended");
     void this.drain().then(() => this.abort.abort());
   }
 
-  /** Waits (at most 20 s) for the running ticket and operator requests to settle. */
+  /** Cancels every running ticket's session, all at the same time; each ticket's own runTicket reports it. */
+  private stopJobs() {
+    for (const job of this.jobs.values()) {
+      job.stop = true;
+      job.files?.stop();
+      job.ask?.bridge.endJob();
+      void job.process?.stop(this.options.grace);
+    }
+  }
+
+  /** Waits (at most 20 s) for the running tickets and operator requests to settle. */
   private async drain() {
     const limit = new AbortController();
-    await Promise.race([Promise.allSettled([this.processing, this.serial]),
+    await Promise.race([Promise.allSettled([this.scheduler.settled(), this.serial]),
       sleep(20000, undefined, { signal: limit.signal }).catch(() => {})]);
     limit.abort();
   }
 
   /**
-   * SIGTERM/SIGINT (contract 2): claim nothing more, cancel the running session, report its ticket
+   * SIGTERM/SIGINT (contract 2): claim nothing more, cancel the running sessions, report each ticket
    * failed "worker stopped", release the pin (best effort, 5 s), and exit 0.
    */
   async shutdown() {
@@ -1469,13 +1536,8 @@ export class Worker {
     this.stopping = true;
     this.endSessionWait();
     report("Stopping: no new tickets.");
-    this.queue.length = 0;
-    if (this.job) {
-      this.job.stop = true;
-      this.job.files?.stop();
-      this.job.ask?.bridge.endJob();
-      void this.job.process?.stop(this.options.grace);
-    }
+    this.scheduler.clear();
+    this.stopJobs();
     this.dropChat("the worker is stopping");
     await this.drain();
     this.tokens.stop();
@@ -1539,10 +1601,11 @@ export class Worker {
       }
     } finally {
       clearInterval(this.heartbeat);
-      await this.processing;
+      this.scheduler.clear();
+      await this.scheduler.settled();
       await this.serial;
       // Nothing a session started outlives the worker.
-      await this.job?.process?.cleanup();
+      await Promise.all([...this.jobs.values()].map(job => job.process?.cleanup()));
       await this.chat?.process.cleanup();
     }
   }

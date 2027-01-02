@@ -29,10 +29,11 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { isObject } from "./auth";
 import { cleanMessage } from "./codex-usage";
+import { ErrorTail } from "./error-tail";
 import { FABLE_WINDOW, type ProbeResult } from "./claude-quota-probe";
 import { DEFAULT_QUOTA_TTL_MINUTES, RATE_LIMIT_CLEARS_MS, type ReportedWindow } from "./gemini-usage";
 import { type TokenEvent, tokenCount } from "./token-queue";
-import { BRANCH_HYGIENE_POLICY, CI_STATUS_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { BRANCH_HYGIENE_POLICY, CI_STATUS_POLICY, EXPLORE_POLICY, FILES_POLICY, PARALLEL_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 
 // ---------- models (the same catalog and aliases channel.py reports for Claude Code 2.1.358) ----------
 
@@ -100,7 +101,9 @@ export type SessionSpec = { sessionId: string; model: string | null; effort: str
   /** The --mcp-config JSON (Goal 12: the ask-relay server "ticket"); the session starts no other MCP server. */
   mcpConfig?: string;
   /** Goal 15: resume this recorded session (--resume, never --fork-session) instead of naming a new one. */
-  resume?: string };
+  resume?: string;
+  /** The worker has more than one lane: the session is told that other tickets may run beside it. */
+  parallel?: boolean };
 
 export function validateClaudeExtraArgs(extra: readonly string[]): ValidatedClaudeExtraArgs {
   if (extra.includes("--")) throw new Error("Invalid --claude-arg: the -- option terminator would hide the scheduling deny list");
@@ -135,7 +138,7 @@ export function headlessArgs(spec: SessionSpec): string[] {
     // Pass the worker policies as one argv value. spawn() takes argv without a shell.
     "--append-system-prompt", `${TICKET_INPUT_POLICY} ${TEST_BUDGET_POLICY} ${SELF_REVIEW_POLICY} ${FILES_POLICY} ${BRANCH_HYGIENE_POLICY} ${EXPLORE_POLICY}`
       // ci_status comes with the ask relay (Goal 21 #20): only a session that has it is told about it.
-      + (spec.mcpConfig ? ` ${CI_STATUS_POLICY}` : ""),
+      + (spec.mcpConfig ? ` ${CI_STATUS_POLICY}` : "") + (spec.parallel ? ` ${PARALLEL_POLICY}` : ""),
     // Only MCP servers the launcher names: the user's own (the ticket-channel watcher among them)
     // must not start inside a worker's session. --mcp-config takes several values: a flag must follow it.
     ...(spec.mcpConfig ? ["--mcp-config", spec.mcpConfig] : []),
@@ -356,6 +359,8 @@ export function classifyClaudeError(error: unknown, rejectedWindow: boolean): Bl
 export class ClaudeUsage {
   windows: ReportedWindow[] = [];
   blocked: Blocked | null = null;
+  /** The worker stopped claiming because its sessions die at start (StartBreaker); only the breaker ends it. */
+  startBlock: Blocked | null = null;
   clearsAt: number | undefined;
   private rejectedUntil: number | undefined;
   private observedAt: Date;
@@ -441,13 +446,20 @@ export class ClaudeUsage {
     this.observedAt = new Date(this.now());
   }
 
+  /** The breaker opened (message) or closed (null). Reported as a rate limit: the broker knows no reason of its own for it. */
+  startsFailing(message: string | null) {
+    this.startBlock = message === null ? null
+      : { reason: "rate_limit", message: cleanMessage(message, this.env), since: new Date(this.now()).toISOString() };
+    this.observedAt = new Date(this.now());
+  }
+
   private key() { return JSON.stringify([this.windows, this.blocked]); }
 
   /** POST /v1/usage body (source claude-statusline: the windows are the status line's). */
   body() {
     this.expire();
     return { source: "claude-statusline" as const, plan: null, observed_at: this.observedAt.toISOString(),
-      windows: this.windows, spend: null, tokens: null, blocked: this.blocked };
+      windows: this.windows, spend: null, tokens: null, blocked: this.blocked ?? this.startBlock };
   }
 }
 
@@ -656,6 +668,7 @@ export class ClaudeProcess {
   readonly child: ChildProcess;
   readonly exited: Promise<Exit>;
   readonly outputClosed: Promise<void>;
+  readonly errors: ErrorTail;
   /** The session's model, from its init message. */
   model: string | null = null;
   results: TurnResult[] = [];
@@ -709,8 +722,8 @@ export class ClaudeProcess {
       this.child.once("error", () => { this.done = true; resolve({ code: null, signal: null }); });
       this.child.once("exit", (code, signal) => { this.done = true; resolve({ code, signal }); });
     });
-    // stderr is drained and dropped: it may carry paths or account details.
-    this.child.stderr!.resume();
+    // stderr may carry paths or account details: only its cleaned last line is ever used (ErrorTail).
+    this.errors = new ErrorTail(this.child.stderr!);
     const lines = createInterface({ input: this.child.stdout!, crlfDelay: Infinity });
     this.outputClosed = new Promise(resolve => lines.once("close", resolve));
     lines.on("line", text => {
