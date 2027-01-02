@@ -8,14 +8,15 @@ import { isObject, storableText } from "./auth";
 import { codexHome } from "./account";
 import { DEFAULT_SANDBOX, describeSandbox, threadSandbox, turnSandbox, type SandboxConfig } from "./codex-sandbox";
 import { codexTokenDelta, codexTokenTotals, ZERO_CODEX_TOKENS, type CodexTokenTotals } from "./codex-usage";
+import { ErrorTail } from "./error-tail";
 import { EFFORTS, resolveAlias } from "./model-tiers";
 import { ProcTree } from "./proc-tree";
 import { containedArgv, DEFAULT_BWRAP, type ContainmentSwitch } from "./session-pidns";
 import { tokenModel, type TokenEvent } from "./token-queue";
-import { BRANCH_HYGIENE_POLICY, EXPLORE_POLICY, FILES_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
+import { BRANCH_HYGIENE_POLICY, EXPLORE_POLICY, FILES_POLICY, PARALLEL_POLICY, TEST_BUDGET_POLICY } from "./worker-policy";
 import { sanitizeResultText } from "./result-text";
 
-type Process = ChildProcessByStdio<Writable, Readable, null>;
+type Process = ChildProcessByStdio<Writable, Readable, Readable>;
 /**
  * How a turn ended. `failure` holds the App Server's TurnError (message and codexErrorInfo) when the
  * turn itself failed; `completed` is true when the turn ran to the end (even with a BLOCKED: answer).
@@ -135,10 +136,11 @@ const DEVELOPER_INSTRUCTIONS = "Handle each broker ticket in the assigned worksp
   + "Input that arrives during a turn comes from the authenticated human operator or the coordinator that owns this ticket. Act on it within the ticket "
   + "and your normal permissions. " + SELF_REVIEW_POLICY + " " + FILES_POLICY + " " + BRANCH_HYGIENE_POLICY + "\n\n" + EXPLORE_POLICY;
 /** A worker with its own CODEX_HOME may read the skills there, on the same terms as ~/.codex. */
-function developerInstructions(): string {
+function developerInstructions(parallel = false): string {
   const home = codexHome();
-  if (home === codexHome({})) return DEVELOPER_INSTRUCTIONS;
-  return DEVELOPER_INSTRUCTIONS + `\n\nYour own CODEX_HOME is ${JSON.stringify(home)}. Inside this directory, including when it is under ~/.ticket-channel, you may have `
+  const instructions = DEVELOPER_INSTRUCTIONS + (parallel ? "\n\n" + PARALLEL_POLICY : "");
+  if (home === codexHome({})) return instructions;
+  return instructions + `\n\nYour own CODEX_HOME is ${JSON.stringify(home)}. Inside this directory, including when it is under ~/.ticket-channel, you may have `
     + "read-only access to its skills/** and plugins/cache/**/skills/** and to the images you generate in generated_images/**; everything else in it stays forbidden.";
 }
 /** Compact before the next ticket once the last request used this share of the context window. */
@@ -179,7 +181,10 @@ function catalogEntries(data: unknown[]): CatalogEntry[] {
 
 /** The App Server process ended. The worker exits instead of starting another session. */
 export class AppServerExited extends Error {
-  constructor(message: string, readonly ticketResult?: string) { super(message); }
+  /** reason: how it ended; detail: the last line of its stderr. */
+  constructor(readonly reason: string, readonly ticketResult?: string, readonly detail?: string) {
+    super(detail ? `${reason}. Last error output: ${detail}` : reason);
+  }
 }
 /** A continuation must use a fresh thread because the previous turn may still own this one. */
 export class ContinuationActiveTurn extends Error {
@@ -279,7 +284,15 @@ export type SessionOptions = {
   containment?: ContainmentSwitch;
   /** The bwrap of the containment wrapper (default /usr/bin/bwrap). */
   bwrap?: string;
+  /** The worker runs several tickets at once: every thread is told so. */
+  parallel?: boolean;
+  /** What this App Server's end means for the worker, for a ticket's failure text (default SERVER_GONE). */
+  exitNote?: string;
 };
+/** The worker ends with its first App Server. */
+export const SERVER_GONE = "The worker stopped and does not respawn it; inspect the workspace before retrying.";
+/** How long a dead App Server's stderr may stay open in processes that outlived it. */
+const STDERR_GRACE = 1000;
 
 /**
  * The argv that starts the App Server. Contained (the default): `setpriv --pdeathsig KILL -- bwrap
@@ -300,7 +313,8 @@ export function appServerArgv(options: Pick<SessionOptions, "command" | "contain
 }
 
 /**
- * One App Server per worker. Tickets get persisted threads by default and idle chat can reuse its
+ * One App Server, which runs one turn at a time: a worker has one of them, and with several lanes one more
+ * per ticket in a further lane. Tickets get persisted threads by default and idle chat can reuse its
  * own thread. The process is never respawned: when it exits, `exited` resolves and every
  * pending call fails with AppServerExited.
  */
@@ -343,6 +357,8 @@ export class CodexSession {
   onRateLimits?: (params: RpcMessage) => void;
   onAccountChanged?: () => void;
   onTokens?: (event: TokenEvent) => void;
+  /** The running thread produced something: a model item, not the echoed input. */
+  onOutput?: () => void;
 
   private constructor(private child: Process, private options: SessionOptions, private tree: ProcTree) {
     this.log = options.log ?? (() => {});
@@ -351,7 +367,12 @@ export class CodexSession {
     this.sandbox = options.sandbox ?? DEFAULT_SANDBOX;
     let launchError: Error | undefined;
     child.on("error", error => { launchError = error; });
-    child.once("exit", () => { void this.cleanupTree(); });
+    const errors = new ErrorTail(child.stderr, chunk => { process.stderr.write(chunk); });
+    child.once("exit", () => {
+      void this.cleanupTree();
+      // "close" waits for the pipes, and a process that outlives the App Server may hold this one.
+      setTimeout(() => child.stderr.destroy(), STDERR_GRACE).unref();
+    });
     child.stdin.on("error", () => {});
     const reader = createInterface({ input: child.stdout, crlfDelay: Infinity });
     reader.on("line", line => this.handle(line));
@@ -359,7 +380,7 @@ export class CodexSession {
       child.once("close", (code, signal) => {
         reader.close();
         const reason = launchError?.message ?? (signal ? `signal ${signal}` : `exit code ${code}`);
-        this.dead = new AppServerExited(`Codex App Server exited (${reason})`);
+        this.dead = new AppServerExited(`Codex App Server exited (${reason})`, undefined, errors.line());
         for (const call of this.calls.values()) { clearTimeout(call.timer); call.reject(this.dead); }
         this.calls.clear();
         for (const turn of this.turns.values()) turn.done?.();
@@ -380,7 +401,7 @@ export class CodexSession {
     // A spawn failure (bwrap gone since the preflight) fails the start like any other: the worker exits and
     // its unit restarts it with backoff. It never falls back to an uncontained App Server.
     const child = spawn(file, args, {
-      cwd: options.cwd, stdio: ["pipe", "pipe", "inherit"], detached: process.platform !== "win32",
+      cwd: options.cwd, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32",
       env: tree.env(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("TICKET_")))),
     });
     // A contained App Server's root is the setpriv/bwrap wrapper: never TERMed (ProcTree.wrapperRoot).
@@ -483,7 +504,7 @@ export class CodexSession {
     return { cwd: this.options.cwd, ...threadSandbox(this.sandbox),
       config: { features: { multi_agent_v2: true }, agents,
         model_auto_compact_token_limit: this.options.autoCompactLimit ?? DEFAULT_CODEX_AUTOCOMPACT, ...(mcpServer ? { mcp_servers: { ticket: mcpServer } } : {}) },
-      developerInstructions: developerInstructions() };
+      developerInstructions: developerInstructions(this.options.parallel) };
   }
 
   private async openThread(ticket = false, mcpServer?: McpServerConfig) {
@@ -760,6 +781,7 @@ export class CodexSession {
       this.runningTurns.delete(params.threadId);
     }
     if (params.threadId !== this.thread || !this.thread) return;
+    if (typeof method === "string" && method.startsWith("item/") && !(isObject(params.item) && params.item.type === "userMessage")) this.onOutput?.();
     if (method === "item/completed" && typeof params.turnId === "string") {
       const item = params.item;
       if (isObject(item) && item.type === "agentMessage" && typeof item.text === "string") {
@@ -1031,8 +1053,8 @@ export class CodexSession {
       return { status: "failed", completed: true, result: `Codex completed turn ${turnId} in thread ${this.thread} without a final response.` };
     } catch (error) {
       if (timedOut && ticket !== null && error instanceof AppServerExited) {
-        throw new AppServerExited(error.message, timeoutResult(
-          `${error.message} while interrupting turn ${turnId}. The worker stopped and does not respawn it; inspect the workspace before retrying.`));
+        throw new AppServerExited(error.reason, timeoutResult(
+          `${error.reason} while interrupting turn ${turnId}. ${this.options.exitNote ?? SERVER_GONE}`), error.detail);
       }
       throw error;
     } finally {

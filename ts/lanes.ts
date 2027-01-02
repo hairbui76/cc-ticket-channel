@@ -239,7 +239,8 @@ export class LaneScheduler<Claim> {
   private again = false;
   private timer?: ReturnType<typeof setTimeout>;
   private lastStart = -Infinity;
-  private nextBlockedTry = 0;
+  /** When the next ticket may be tried against a block; undefined while there is none. */
+  private nextBlockedTry?: number;
   private readonly reasons = new Map<string, string>();
   private readonly now: () => number;
 
@@ -306,7 +307,10 @@ export class LaneScheduler<Claim> {
     let index = 0;
     if (options.lanes > 1) {
       const blocked = options.blocked();
-      if (blocked) {
+      if (!blocked) this.nextBlockedTry = undefined;
+      else {
+        // Counted from the block's first sight: what blocked the account has only just failed.
+        this.nextBlockedTry ??= this.now() + RETRY_MS;
         const wait = this.nextBlockedTry - this.now();
         if (blocked === "wait" || this.lanes.size > 0 || wait > 0) {
           this.held("*", "the account is blocked");

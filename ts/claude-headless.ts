@@ -362,6 +362,7 @@ export class ClaudeUsage {
   /** The worker stopped claiming because its sessions die at start (StartBreaker); only the breaker ends it. */
   startBlock: Blocked | null = null;
   clearsAt: number | undefined;
+  private blockedAt = 0;
   private rejectedUntil: number | undefined;
   private observedAt: Date;
 
@@ -417,9 +418,12 @@ export class ClaudeUsage {
     return reason;
   }
 
-  /** A turn that worked clears any block. */
-  succeeded(): boolean {
-    if (!this.blocked) return false;
+  /**
+   * A turn that worked clears any block. openedAt: when its session started, unless the session itself met the
+   * block; a neighbour that was running before the block and now ends proves nothing about the account.
+   */
+  succeeded(openedAt = Infinity): boolean {
+    if (!this.blocked || openedAt < this.blockedAt) return false;
     this.clear();
     return true;
   }
@@ -437,6 +441,7 @@ export class ClaudeUsage {
     const since = this.blocked?.reason === reason ? this.blocked.since : new Date(this.now()).toISOString();
     this.blocked = { reason, message: [...cleanMessage(message, this.env)].slice(0, 300).join("") || reason, since };
     this.clearsAt = until;
+    this.blockedAt = this.now();
     this.observedAt = new Date(this.now());
   }
 

@@ -214,6 +214,12 @@ export class UsageReporter {
   private started = false;
   private queue: Promise<void> = Promise.resolve();
   private blocked: Blocked | null = null;
+  /** When the last failure blocked the account. */
+  private blockedAt = 0;
+  /** Failures that will block the worker once their queued step has run. */
+  private blocking = 0;
+  /** The worker stopped claiming because its tickets die at start (StartBreaker); only the breaker ends it. */
+  private startBlock: Blocked | null = null;
   /** The window a quota block waits for, when a turn was refused for credits with that window (nearly) full. */
   private waitsFor: { id: string; resetsAt: number } | null = null;
   private checkedAt = 0;
@@ -293,7 +299,11 @@ export class UsageReporter {
   turnFailed(message: string, codexErrorInfo: unknown = null) {
     const failure = classifyFailure(message, codexErrorInfo);
     if (!failure) return;
+    this.blocking++;
+    const failedAt = this.now();
     this.enqueue(async () => {
+      this.blocking--;
+      this.blockedAt = failedAt;
       const full = failure !== "credits" ? undefined
         : this.windows().filter(w => w.used_percent >= NEARLY_FULL && w.resets_at !== null && Date.parse(w.resets_at) > this.now())
           .sort((a, b) => Date.parse(b.resets_at!) - Date.parse(a.resets_at!))[0];
@@ -306,10 +316,13 @@ export class UsageReporter {
     });
   }
 
-  /** A turn ran to the end: the account works again, whatever blocked it. */
-  turnCompleted() {
+  /**
+   * A turn ran to the end: the account works again, whatever blocked it. startedAt: when the turn started; one
+   * that was running before the block (a neighbour lane's) and now ends proves nothing.
+   */
+  turnCompleted(startedAt = Infinity) {
     this.enqueue(async () => {
-      if (!this.blocked) return;
+      if (!this.blocked || startedAt < this.blockedAt) return;
       this.blocked = null;
       await this.report();
     });
@@ -317,6 +330,27 @@ export class UsageReporter {
 
   /** The current blocked state (null when not blocked). */
   get blockedState(): Blocked | null { return this.blocked && { ...this.blocked }; }
+
+  /** Whether the account is blocked, a failure told a moment ago included. */
+  get accountBlocked(): boolean { return this.blocked !== null || this.blocking > 0; }
+
+  /** Whether polling can end a block: with known windows, or the check of a credits or billing block. */
+  get clearsItself(): boolean {
+    if (this.blocked && (this.blocked.reason === "credits" || this.blocked.reason === "billing")) return this.options.check !== undefined;
+    return this.windows().length > 0;
+  }
+
+  /** The quota windows known now. */
+  get quotaWindows(): readonly UsageWindow[] { return this.windows(); }
+
+  /** The breaker opened (message) or closed (null). Reported as a rate limit: the broker knows no reason of its own for it. */
+  startsFailing(message: string | null) {
+    this.enqueue(async () => {
+      this.startBlock = message === null ? null
+        : { reason: "rate_limit", message: cleanMessage(message), since: new Date(this.now()).toISOString() };
+      await this.report();
+    });
+  }
 
   /**
    * A quota or rate-limit block clears once every known window is below 100%; one that waits for a
@@ -351,9 +385,10 @@ export class UsageReporter {
   /** The body for what is known now, or undefined when nothing is. */
   body(): UsageBody | undefined {
     const windows = this.windows();
-    if (!windows.length && !this.extra.spend && !this.extra.tokens && this.plan === null && !this.blocked) return;
+    if (!windows.length && !this.extra.spend && !this.extra.tokens && this.plan === null && !this.blocked && !this.startBlock) return;
+    const blocked = this.blocked ?? this.startBlock;
     return { source: "codex-app-server", plan: this.plan, observed_at: this.observedAt.toISOString(), windows, ...this.extra,
-      blocked: this.blocked && { ...this.blocked } };
+      blocked: blocked && { ...blocked } };
   }
 
   private enqueue(step: () => Promise<void>) {

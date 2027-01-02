@@ -133,6 +133,8 @@ describe("lanes", () => {
     await pass(120);
     expect(ids()).toEqual([]);
     state.blocked = "try";
+    await pass(150);
+    expect(ids()).toEqual([]);
     await pass(30);
     expect(ids()).toEqual(["a"]);
     await pass(400);

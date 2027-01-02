@@ -741,6 +741,8 @@ export class Worker {
       calls.flush();
       for (const event of remainderEvents(process.results.at(-1)?.modelUsage, reported, sessionId, ticket)) this.tokens.enqueue(event);
     });
+    const openedAt = Date.now();
+    let metBlock = false;
     process.onLine = line => {
       if (line.type === "system" && line.subtype === "init" && typeof line.model === "string") {
         process.initModel = line.model;
@@ -750,12 +752,18 @@ export class Worker {
           this.reportModels();
         }
       }
-      if (line.type === "rate_limit_event" && this.usage.rateLimit(line.rate_limit_info)) this.reportUsage(true);
+      if (line.type === "rate_limit_event") {
+        if (isObject(line.rate_limit_info) && line.rate_limit_info.status === "rejected") metBlock = true;
+        if (this.usage.rateLimit(line.rate_limit_info)) this.reportUsage(true);
+      }
       if (line.type === "assistant" && line.error) {
         const message = isObject(line.message) && Array.isArray(line.message.content)
           ? line.message.content.map(part => isObject(part) && typeof part.text === "string" ? part.text : "").join(" ") : "";
         const reason = this.usage.failed(line.error, message);
-        if (reason) this.reportUsage(true);
+        if (reason) {
+          metBlock = true;
+          this.reportUsage(true);
+        }
         if (reason === "quota") void this.probeUsage();
       }
       calls.line(line, sessionId, ticket);
@@ -764,7 +772,7 @@ export class Worker {
       // The session is alive while it reports a turn: record its tree now, so what the turn left running
       // (a background job, a detached child) stays the session's once the session exits.
       process.observe();
-      if (!result.isError && this.usage.succeeded()) this.reportUsage(true);
+      if (!result.isError && this.usage.succeeded(metBlock ? undefined : openedAt)) this.reportUsage(true);
       this.recordCost(sessionId, result, ticket);
     };
     return process;

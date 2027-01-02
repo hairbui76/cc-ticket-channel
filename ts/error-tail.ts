@@ -26,6 +26,11 @@ export class ErrorTail {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([this.closed, new Promise(resolve => { timer = setTimeout(resolve, DRAIN_MS); })]);
     clearTimeout(timer);
+    return this.line(env);
+  }
+
+  /** The same for what has arrived so far. */
+  line(env: Record<string, string | undefined> = process.env): string | undefined {
     // Terminal colours go whole: cleanMessage would only take their escape character.
     const lines = this.text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").split(/[\r\n]+/);
     const line = lines.reverse().find(part => /[\p{L}\p{N}]/u.test(part));
