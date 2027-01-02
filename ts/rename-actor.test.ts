@@ -19,7 +19,7 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const TABLES = ["tickets", "events", "messages", "dashboard_sessions", "actor_sessions", "released_sessions", "actor_usage", "usage_samples",
   "oauth_clients", "oauth_codes", "oauth_tokens", "model_config_desired", "model_config_reports", "token_events", "token_prices",
-  "ticket_leases", "model_tiers", "ticket_questions", "identities", "revoked_keys", "schema_migrations"];
+  "ticket_leases", "model_tiers", "ticket_questions", "identities", "revoked_keys", "schema_migrations", "chat_settings", "chats", "chat_messages", "chat_files"];
 
 /**
  * A migrated throwaway database whose URL carries a password: the test role's own, or PASSWORD
@@ -130,6 +130,10 @@ async function seed(sql: SQL) {
     ('tk-a2','refresh','fam1','client-1','A','kdA','https://broker/mcp','mcp',9999999999999),
     ('tk-b','access','fam3','client-1','B','kdB','https://broker/mcp','mcp',9999999999999),
     ('tk-mc','access','fam2','client-1','master-codex','kdMC','https://broker/mcp','mcp',9999999999999)`;
+  await sql`INSERT INTO chats(id,owner,title,level,chosen_worker,worker,last_activity) VALUES
+    ('00000000-0000-4000-8000-00000000000a','A','mine','named','A','A','2026-07-01Z'), ('00000000-0000-4000-8000-00000000000b','B','other','named','B','B','2026-07-01Z')`;
+  await sql`INSERT INTO chat_messages(chat,number,role,turn,worker,text) VALUES
+    ('00000000-0000-4000-8000-00000000000a',1,'assistant',gen_random_uuid(),'A','hi'), ('00000000-0000-4000-8000-00000000000b',1,'assistant',gen_random_uuid(),'B','hi')`;
 }
 
 type Snapshot = Record<string, Record<string, unknown>[]>;
@@ -260,11 +264,12 @@ describe("rename-actor", () => {
       "actor_usage.actor": 1, "usage_samples.actor": 2, "oauth_codes.actor": 1, "oauth_tokens.actor": 2,
       "model_config_desired.actor": 1, "model_config_desired.updated_by": 1, "model_config_reports.actor": 1, "token_events.actor": 2,
       "ticket_leases.actor": 1, "ticket_leases.released_by": 1, "ticket_questions.worker": 1, "ticket_questions.answered_by": 1,
+      "chats.owner": 1, "chats.chosen_worker": 1, "chats.worker": 1, "chat_messages.worker": 1,
       "tickets.owner": 3, "identities.id": 1, "identities.created_by": 1, "identities.revoked_by": 0, "revoked_keys.actor": 1,
       "dashboard_sessions.actor": 1,
       "events.data.worker": 4, "events.data.peer": 2, "events.data.sender": 1, "events.data.actor": 2,
       "events.data.from": 1, "events.data.to": 1, "events.data.by": 4,
-      "events.data.conflicts.actor": 1, total: 60 });
+      "events.data.conflicts.actor": 1, total: 64 });
     expect(run.stdout.split("\n")[0]).toBe("Renamed A to master");
     // Spot checks on what must stay: master-codex, B, free text, digests and the dashboard session.
     expect(after.tickets.find(t => t.id === "t-mc")!.worker).toBe("master-codex");

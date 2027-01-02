@@ -697,9 +697,15 @@ export class Chats {
         AND NOT hidden ORDER BY number DESC LIMIT 1`;
       const was = now.worker ?? before?.worker ?? null;
       if (was !== null && was !== worker) {
-        await tx`UPDATE chat_messages SET number = number + 1 WHERE chat = ${row.chat} AND number >= ${now.number}`;
-        await tx`INSERT INTO chat_messages (chat, number, role, text, detail) VALUES (${row.chat}, ${now.number}, 'notice',
-          ${this.notice(now.worker, previous, worker)}, ${before ? LOST_DETAIL : null})`;
+        const text = this.notice(now.worker, previous, worker), detail = before ? LOST_DETAIL : null;
+        // An answer that goes from worker to worker has one notice, not one for each of them.
+        const [told] = await tx`UPDATE chat_messages SET text = ${text}, detail = ${detail} WHERE role = 'notice' AND NOT hidden
+          AND (chat, number) = (SELECT chat, max(number) FROM chat_messages WHERE chat = ${row.chat} AND number < ${now.number} GROUP BY chat)
+          RETURNING id`;
+        if (!told) {
+          await tx`UPDATE chat_messages SET number = number + 1 WHERE chat = ${row.chat} AND number >= ${now.number}`;
+          await tx`INSERT INTO chat_messages (chat, number, role, text, detail) VALUES (${row.chat}, ${now.number}, 'notice', ${text}, ${detail})`;
+        }
       }
       const session: string | null = now.worker === worker ? now.agent_session : null;
       const [message] = await tx`UPDATE chat_messages SET state = 'writing', worker = ${worker}, model = ${model}, effort = ${effort}, started_at = now()
@@ -1010,7 +1016,8 @@ export class Chats {
     for (const run of runs) run.dirty = false;
     this.broker.queue.run("chat_store", "broker", async tx => {
       for (const run of runs) {
-        await tx`UPDATE chat_messages SET text = ${clean(run.text)}, agents = ${run.agents}::jsonb WHERE turn = ${run.turn} AND state = 'writing'`;
+        // Half a character at the end stays out: after a restart the worker goes on from here.
+        await tx`UPDATE chat_messages SET text = ${clean(run.text.replace(/[\uD800-\uDBFF]$/, ""))}, agents = ${run.agents}::jsonb WHERE turn = ${run.turn} AND state = 'writing'`;
       }
     }).catch(error => {
       for (const run of runs) run.dirty = true;

@@ -51,7 +51,7 @@ export type Wait = {
   /** The page asks: wait, or switch to somebody else. */
   choose: boolean;
 };
-export type Pick = { worker: Candidate; model: string | null; effort: string | null };
+export type Found = { worker: Candidate; model: string | null; effort: string | null };
 
 const text = (value: unknown) => value === undefined || value === null || value === "" ? null : value;
 
@@ -77,7 +77,7 @@ export function parseChoice(value: unknown): Choice {
  * for: an explicit model or effort is never replaced. Without one the chat's default applies, and
  * null leaves it to the worker.
  */
-export function modelFor(worker: Pick_<Candidate>, choice: Choice): { model: string | null; effort: string | null } | null {
+export function modelFor(worker: Pick<Candidate, "type" | "models" | "current">, choice: Choice): { model: string | null; effort: string | null } | null {
   const { models, current } = worker;
   const entry = (id: string | null) => models.find(model => model.id === id);
   let chosen: ModelEntry | undefined;
@@ -95,7 +95,6 @@ export function modelFor(worker: Pick_<Candidate>, choice: Choice): { model: str
   if (!chosen) return { model: null, effort: null };
   return { model: chosen.id, effort: chosen.efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : chosen.default_effort };
 }
-type Pick_<T extends Candidate> = { [K in "type" | "models" | "current"]: T[K] };
 
 /** The fullest window that counts: not one that reset meanwhile, nor one the worker does not draw from. */
 export function worstWindow(usage: Usage | null, model: string | null = null, now = Date.now()): Window | null {
@@ -124,8 +123,8 @@ const earliest = (workers: Candidate[]) => workers.map(worker => worker.until).f
  * Auto takes the lowest worst window below 90%, then the fewest open chats; a type prefers the same
  * but may use an account up.
  */
-export function pick(choice: Choice, current: string | null, workers: readonly Candidate[]): Pick | { wait: Wait } {
-  const take = (worker: Candidate): Pick => ({ worker, ...modelFor(worker, choice)! });
+export function pick(choice: Choice, current: string | null, workers: readonly Candidate[]): Found | { wait: Wait } {
+  const take = (worker: Candidate): Found => ({ worker, ...modelFor(worker, choice)! });
   const wait = (reason: Wait["reason"], worker: Candidate | null, until: string | null, choose: boolean): { wait: Wait } =>
     ({ wait: { reason, worker: worker?.id ?? null, state: worker?.state ?? null, until, choose } });
 
