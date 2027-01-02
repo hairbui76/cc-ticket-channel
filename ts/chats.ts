@@ -6,7 +6,8 @@
 //
 // WORKER PROTOCOL (the Claude, Codex and Gemini chat lanes follow this)
 //
-// 1. Offer. A worker that can chat adds these tokens to X-Ticket-Capabilities on GET /v1/events:
+// 1. Offer. A worker that can chat adds these tokens to X-Ticket-Capabilities (separated by commas, the
+//    whole header up to 200 characters) on GET /v1/events:
 //      web-chat               it answers chats; without this it is never offered
 //      web-chat-lane.<n>      answers it may write at once (1 or 2, default 2)
 //      web-chat-machine.<h>   16 to 32 hex digits, a hash of the machine; workers with the same hash
