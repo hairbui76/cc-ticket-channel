@@ -2,6 +2,7 @@ import type { Server } from "bun";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { parseArgs } from "node:util";
+import { CHAT_BODY_MAX, Chats } from "./chats";
 import { Auth, Identity, RequestError, coordinatorId, coordinatorLabel, provision, provisionApp, provisionCi } from "./auth";
 import { Broker, type Watcher, accountHeader, capabilitiesHeader, clientKind, parseReleaseBody, pinAccessMcp, pinAccessV1,
   sessionId, sessionKind, startWriteQueueMetrics, describeError, ticketId } from "./core";
@@ -171,8 +172,12 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     settings: () => telegram.settings(), deliver: notice => telegram.sendNotice(notice),
     lastSent: await telegram.recentKeys(Date.now() - 7 * 24 * 3600e3), ...scaled });
   await notifier.start();
+  // TICKET_CHAT_GRACE_MS shortens the time a worker has to come back to its answer, for tests only (100..60000).
+  const chatGrace = Number(process.env.TICKET_CHAT_GRACE_MS);
+  const chats = new Chats(broker, Number.isInteger(chatGrace) && chatGrace >= 100 && chatGrace <= 60_000 ? { graceMs: chatGrace } : {});
+  await chats.start();
   const dashboard = new Dashboard(broker, passwordLimiter, remote.publicUrl?.startsWith("https:") ?? false, undefined,
-    { coordinatorLabel: remote.coordinatorLabel, telegram, gate, reloadIdentities });
+    { coordinatorLabel: remote.coordinatorLabel, telegram, gate, reloadIdentities, chats });
   passwordsChanged = actors => dashboard.passwordsChanged(actors);
   const trusted = remote.trustedProxies ?? new Set<string>();
   const onSocket = "unix" in address;
@@ -235,6 +240,24 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       if (error instanceof RequestError) return Response.json(errorBody(error), { status: error.status, headers: cors });
       throw error;
     }
+  }
+
+  async function workerChat(request: Request, path: string): Promise<Response> {
+    const { actor, keyDigest } = await auth.identify(request.headers);
+    const session = v1Session(request.headers);
+    const m = /^\/v1\/chat\/turns\/([0-9a-f-]{36})(?:\/(transcript|delta|end))?$/.exec(path);
+    const post = m?.[2] === "delta" || m?.[2] === "end";
+    if (!m || request.method !== (post ? "POST" : "GET") || auth.roleOf(actor) !== "worker") throw new RequestError(404, "Unknown endpoint");
+    let body: unknown;
+    if (post) {
+      const limited = await limitedRequest(request, CHAT_BODY_MAX);
+      try { body = await limited.json(); } catch { throw new RequestError(400, "Invalid JSON"); }
+    }
+    // The body took a while to arrive: the key may have been revoked or rotated meanwhile.
+    if (!auth.holdsKey(actor, keyDigest)) throw new RequestError(401, "Unauthorized");
+    const answer = m[2] === "delta" ? chats.delta(actor, session, m[1], body) : m[2] === "end" ? await chats.end(actor, session, m[1], body)
+      : m[2] === "transcript" ? await chats.transcript(actor, session, m[1]) : await chats.question(actor, session, m[1]);
+    return Response.json(answer, { headers: { "cache-control": "no-store" } });
   }
 
   async function workerFiles(request: Request, url: URL, ticket: string, fileId?: string): Promise<Response> {
@@ -340,6 +363,8 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
       if (files && (request.method === "GET" || workerUpload)) {
         return await workerFiles(request, url, files[1], files[2]);
       }
+      // A worker's chat lane (the protocol: ts/chats.ts). No pin: the worker's live socket is the proof.
+      if (url.pathname.startsWith("/v1/chat/")) return await workerChat(request, url.pathname);
       const isSocket = request.method === "GET" && url.pathname === "/v1/events";
       const tool = request.method === "POST" && /^\/v1\/tools\/([a-z_]+)$/.exec(url.pathname);
       // Usage reports share /v1's auth, session header and pin rules, but are no tool.
@@ -402,6 +427,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
     //    connect replay starts and a running one stops at its next step.
     broker.stopHeartbeat();
     broker.beginShutdown();
+    chats.stop();
     notifier.stop();
     stopMetrics();
     // 2. No new connections (HTTP or WebSocket); the requests in flight go on and get their answers.

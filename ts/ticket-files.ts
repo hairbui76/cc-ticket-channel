@@ -101,7 +101,8 @@ export class FileStore {
   /** Call after deleting references, serialized with put and reference creation for this hash. */
   async removeIfUnreferenced(sha256: string, sql: Sql): Promise<boolean> {
     const blob = this.path(sha256);
-    const references = await sql`SELECT 1 FROM ticket_files WHERE sha256 = ${sha256} LIMIT 1`;
+    const references = await sql`SELECT 1 FROM ticket_files WHERE sha256 = ${sha256}
+      UNION ALL SELECT 1 FROM chat_files WHERE sha256 = ${sha256} LIMIT 1`;
     if (references.length > 0) return false;
     try {
       await unlink(blob);

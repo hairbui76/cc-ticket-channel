@@ -521,6 +521,54 @@ INSERT INTO token_prices(model,input,output,cache_read) VALUES
 ON CONFLICT (model) DO NOTHING;
 `,
   },
+  {
+    // The web chat (docs/superpowers/specs/2027-01-02-web-chat-design.md, ts/chats.ts). Only new
+    // tables and one nullable column, so an older broker runs on this schema. chats.worker is the
+    // worker that answers now and agent_session its session (NULL: the next answer starts from the
+    // stored transcript); chosen_worker is the one the admin named. An answer is an assistant row with
+    // its own turn ID. hidden rows were replaced by an edit or a retry. number orders a chat's rows and
+    // is deferrable because a notice is put in between. search leaves out an answer still being written,
+    // and the text past 100,000 characters (a tsvector holds at most 1 MB). kind 'project' is for later.
+    version: 23,
+    sql: `
+CREATE TABLE chat_settings (
+  id boolean PRIMARY KEY DEFAULT true CHECK (id), enabled boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE chats (
+  id uuid PRIMARY KEY, owner text NOT NULL, kind text NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat','project')),
+  title text NOT NULL, title_source text NOT NULL DEFAULT 'message' CHECK (title_source IN ('message','agent','user')),
+  level text NOT NULL CHECK (level IN ('auto','type','named')), type text CHECK (type IN ('claude','gpt','gemini')),
+  chosen_worker text, model text, effort text, worker text, agent_session text,
+  created_at timestamptz NOT NULL DEFAULT now(), last_activity timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz,
+  search tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, title)) STORED,
+  CHECK ((level = 'type') = (type IS NOT NULL) AND (level = 'named') = (chosen_worker IS NOT NULL)));
+CREATE INDEX chats_owner_activity ON chats(owner, last_activity DESC, id DESC) WHERE deleted_at IS NULL;
+CREATE INDEX chats_deleted ON chats(deleted_at) WHERE deleted_at IS NOT NULL;
+CREATE TABLE chat_messages (
+  id bigserial PRIMARY KEY, chat uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE, number integer NOT NULL,
+  role text NOT NULL CHECK (role IN ('user','assistant','notice','card')), text text NOT NULL DEFAULT '', detail text,
+  state text NOT NULL DEFAULT 'done' CHECK (state IN ('waiting','writing','done','stopped','failed')),
+  hidden boolean NOT NULL DEFAULT false, turn uuid UNIQUE, attempt smallint NOT NULL DEFAULT 0,
+  worker text, model text, effort text, tokens jsonb, agents jsonb, error text,
+  created_at timestamptz NOT NULL DEFAULT now(), started_at timestamptz, finished_at timestamptz,
+  search tsvector GENERATED ALWAYS AS (CASE WHEN state IN ('waiting','writing') THEN NULL
+    ELSE to_tsvector('simple'::regconfig, left(text, 100000)) END) STORED,
+  UNIQUE (chat, number) DEFERRABLE INITIALLY IMMEDIATE,
+  CHECK ((role = 'assistant') = (turn IS NOT NULL)));
+CREATE INDEX chat_messages_active ON chat_messages(chat) WHERE state IN ('waiting','writing');
+CREATE UNIQUE INDEX chat_messages_one_writing ON chat_messages(chat) WHERE state = 'writing';
+CREATE INDEX chat_messages_search ON chat_messages USING gin(search);
+CREATE TABLE chat_files (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), chat uuid NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  message bigint REFERENCES chat_messages(id) ON DELETE CASCADE, name text NOT NULL, mime text NOT NULL,
+  bytes bigint NOT NULL CHECK (bytes >= 0), sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX chat_files_chat ON chat_files(chat);
+CREATE INDEX chat_files_message ON chat_files(message);
+CREATE INDEX chat_files_sha256 ON chat_files(sha256);
+ALTER TABLE token_events ADD COLUMN chat_id uuid;
+`,
+  },
 ];
 
 /** Read the database URL from --database-url-file, else TICKET_DATABASE_URL. */

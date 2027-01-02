@@ -42,6 +42,7 @@ export const CACHE_WRITE_FACTOR = 1.25;
 export const CACHE_WRITE_1H_FACTOR = 2;
 const FUTURE_SLACK_MS = 10 * 60 * 1000;
 const KEY = /^[\x20-\x7e]{1,200}$/;
+const CHAT = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const TICKET = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 export const BILLINGS = ["api_key", "subscription"] as const;
@@ -51,6 +52,8 @@ export type Counts = Record<typeof COUNTS[number], number | null>;
 export type TokenEvent = Counts & {
   key: string; at: string; model: string | null; cache_creation_1h: number | null; source_total: number | null;
   cost_usd: number | null; ticket_id?: string | null;
+  /** The web chat the tokens were used for; such an event never counts for a ticket. */
+  chat_id?: string;
 };
 export type TokenBatch = { billing: Billing | null; cost_source: "client" | null; events: TokenEvent[] };
 export type TokensResult = { accepted: number; duplicates: number; unattributed: number };
@@ -80,6 +83,8 @@ function event(value: unknown, index: number, now: number, clientCost: boolean):
   if (model !== null && !modelText(model)) throw bad(at("model"));
   const ticket = absent(value.ticket_id) ? null : value.ticket_id;
   if (ticket !== null && (typeof ticket !== "string" || !TICKET.test(ticket))) throw bad(at("ticket_id"));
+  const chat = absent(value.chat_id) ? null : value.chat_id;
+  if (chat !== null && (typeof chat !== "string" || !CHAT.test(chat) || ticket !== null)) throw bad(at("chat_id"));
   const counts = Object.fromEntries(COUNTS.map(name => [name, count(value[name], at(name))])) as Counts;
   // The 1-hour part of the cache writes cannot exceed them.
   const hour = count(value.cache_creation_1h, at("cache_creation_1h"));
@@ -93,7 +98,8 @@ function event(value: unknown, index: number, now: number, clientCost: boolean):
   }
   return { key: value.key, at: isoTime(value.at, at("at"), now), model: model as string | null, ...counts,
     cache_creation_1h: hour, source_total: count(value.source_total, at("source_total")), cost_usd: cost,
-    ...(Object.hasOwn(value, "ticket_id") ? { ticket_id: ticket as string | null } : {}) };
+    ...(Object.hasOwn(value, "ticket_id") ? { ticket_id: ticket as string | null } : {}),
+    ...(chat === null ? {} : { chat_id: chat }) };
 }
 
 /**
@@ -138,19 +144,20 @@ export const totalOf = (e: Counts) => (e.input ?? 0) + (e.cached_input ?? 0) + (
  * one becomes the ticket the actor had running at `at` (claimed_at <= at <= finished_at, the
  * latest claim), else null ("chat/idle"). Retries are idempotent: ON CONFLICT (actor, key) DO
  * NOTHING, so a key seen before (or twice in one batch) counts as a duplicate.
+ * An event with a chat_id (the web chat) belongs to no ticket; the chat is kept only when the actor answered in it.
  * Returns the counts plus the attributed tickets of the stored events (for the SSE event).
  */
 export async function insertTokens(db: Db, actor: string, account: string | null, batch: TokenBatch)
     : Promise<TokensResult & { tickets: string[] }> {
-  const rows = batch.events.map((e, i) => ({ ...e, i, total: totalOf(e), infer_ticket: e.ticket_id === undefined }));
+  const rows = batch.events.map((e, i) => ({ ...e, i, total: totalOf(e), infer_ticket: e.ticket_id === undefined && e.chat_id === undefined }));
   const stored = await db.unsafe(`
     WITH input AS (
       SELECT * FROM jsonb_to_recordset($1::text::jsonb) AS x(i int, key text, at timestamptz, model text, input bigint,
         cached_input bigint, cache_creation bigint, cache_creation_1h bigint, output bigint, reasoning bigint, total bigint,
-        source_total bigint, cost_usd float8, ticket_id text, infer_ticket boolean)
+        source_total bigint, cost_usd float8, ticket_id text, infer_ticket boolean, chat_id uuid)
     )
     INSERT INTO token_events(actor,key,at,model,input,cached_input,cache_creation,cache_creation_1h,output,reasoning,total,
-      source_total,cost_usd,ticket_id,account,billing,cost_source)
+      source_total,cost_usd,ticket_id,account,billing,cost_source,chat_id)
     SELECT $2, x.key, x.at, x.model, x.input, x.cached_input, x.cache_creation, x.cache_creation_1h, x.output, x.reasoning,
       x.total, x.source_total, x.cost_usd,
       CASE WHEN x.ticket_id IS NOT NULL
@@ -159,7 +166,9 @@ export async function insertTokens(db: Db, actor: string, account: string | null
                 AND (t.finished_at IS NULL OR x.at <= t.finished_at)
               ORDER BY t.claimed_at DESC, t.seq DESC LIMIT 1)
       END,
-      $3, $4, $5
+      $3, $4, $5,
+      (SELECT c.id FROM chats c WHERE c.id = x.chat_id
+        AND EXISTS (SELECT 1 FROM chat_messages m WHERE m.chat = c.id AND m.worker = $2))
     FROM input x ORDER BY x.i
     ON CONFLICT (actor, key) DO NOTHING
     RETURNING key, ticket_id`, [JSON.stringify(rows), actor, account, batch.billing, batch.cost_source]);

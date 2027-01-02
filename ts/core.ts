@@ -249,8 +249,15 @@ type FileScope = { worker: string } | { creator: string };
  * ask_master and question_delivered need it.
  */
 export type Ctx = { db: Db; pooled: boolean; out: Push[]; capabilities?: ReadonlySet<string>; session?: string };
-export type StreamKind = "ticket_file" | "event" | "message" | "presence" | "usage" | "tokens";
+export type StreamKind = "ticket_file" | "event" | "message" | "presence" | "usage" | "tokens" | "chat";
+/** creator: the app of a ticket event; for "chat" the admin the chat belongs to, the only one who may see it. */
 export type StreamListener = (kind: StreamKind, data: unknown, creator?: string | null) => void;
+/** What the web chat (ts/chats.ts) hears about the watchers: one is ready for live pushes, or gone. */
+export type WatcherHook = {
+  ready(ws: ServerWebSocket<Watcher>): void;
+  /** released: the worker ended its session, so it does not come back in a moment. */
+  gone(ws: ServerWebSocket<Watcher>, released: boolean): void;
+};
 /** The SSE "tokens" event: the actors and tickets with new token events since the last one. */
 export type TokensStreamEvent = { actors: string[]; tickets: string[] };
 /** The SSE "tokens" event is sent at most this often. */
@@ -798,6 +805,7 @@ export class Broker {
   private readonly usageRefreshWaitMs: number;
   private readonly usageRefreshEveryMs: number;
   /** The debounced SSE "tokens" event: what changed since the last one, its timer and when it went out. */
+  private readonly watcherHooks = new Set<WatcherHook>();
   private tokensPending: { actors: Set<string>; tickets: Set<string> } | null = null;
   private tokensTimer: ReturnType<typeof setTimeout> | undefined;
   private lastTokensEvent = -Infinity;
@@ -1004,7 +1012,8 @@ export class Broker {
         && /^[0-9a-f]{64}$/.test(entry.name)).map(entry => entry.name);
       if (!hashes.length) continue;
       const referenced = await this.sql<{ sha256: string }[]>
-        `SELECT DISTINCT sha256 FROM ticket_files WHERE sha256 = ANY(${hashes}::text[])`;
+        `SELECT sha256 FROM ticket_files WHERE sha256 = ANY(${hashes}::text[])
+          UNION SELECT sha256 FROM chat_files WHERE sha256 = ANY(${hashes}::text[])`;
       const live = new Set(referenced.map(row => row.sha256));
       for (const hash of hashes) {
         if (this.stopping) return;
@@ -1149,6 +1158,21 @@ export class Broker {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
+
+  /** Hear about every watcher that becomes ready or goes away; returns its removal. */
+  onWatcher(hook: WatcherHook) {
+    this.watcherHooks.add(hook);
+    return () => { this.watcherHooks.delete(hook); };
+  }
+
+  private watcherChanged(change: (hook: WatcherHook) => void) {
+    for (const hook of this.watcherHooks) {
+      try { change(hook); } catch (error) { console.error(`Ticket broker: a watcher hook failed: ${describeError(error)}`); }
+    }
+  }
+
+  /** An SSE "chat" event for one admin's own dashboard pages. */
+  streamChat(owner: string, data: unknown) { this.stream("chat", data, owner); }
 
   private stream(kind: StreamKind, data: unknown, creator?: string | null) {
     for (const listener of this.listeners) {
@@ -2829,6 +2853,7 @@ export class Broker {
       this.connected.delete(actor);
       clearTimeout(watcher.data.expiryTimer);
       const offline = this.presenceChange(watcher, false);
+      this.watcherChanged(hook => hook.gone(watcher, true));
       watcher.close(4000, "session ended");
       await offline;
     } else {
@@ -3530,6 +3555,7 @@ export class Broker {
         ws.data.backlog = [];
         ws.data.replaying = false;
       }
+      if (finished && open() && this.connected.get(actor) === ws) this.watcherChanged(hook => hook.ready(ws));
     }
   }
 
@@ -3537,6 +3563,7 @@ export class Broker {
     clearTimeout(ws.data.expiryTimer);
     if (this.connected.get(ws.data.actor) !== ws) return;
     this.connected.delete(ws.data.actor);
+    this.watcherChanged(hook => hook.gone(ws, false));
     await this.presenceChange(ws, false);
   }
 }

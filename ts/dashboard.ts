@@ -4,6 +4,7 @@
 // (ts/passwords.ts), so a password change, reset or revoke ends them (a token rotation does not).
 // The dashboard's writes act as that admin (audited as "operator"): the admin acts on every owner's ticket.
 import type { Server } from "bun";
+import type { Chats } from "./chats";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isIP } from "node:net";
@@ -47,7 +48,7 @@ const SIGN_IN_REFUSED = "ID or password not accepted";
 /** 429 for a blocked (ID, address) pair: the refusal plus when to try again. */
 const limited = (error: string, retryAfter: number) => Response.json({ error, retry_after: retryAfter },
   { status: 429, headers: { "cache-control": "no-store", "retry-after": String(retryAfter) } });
-type StreamViewer = { sessionDigest: string } | { creator: string };
+type StreamViewer = { sessionDigest: string; actor: string } | { creator: string };
 /** A live dashboard session: its digest, the signed-in admin, and a Set-Cookie value when extended. */
 type Session = { digest: string; actor: string; role: "admin"; setCookie?: string };
 
@@ -182,6 +183,8 @@ export type DashboardOptions = {
   gate?: PublicWriteGate;
   /** Goal 28: progress and ETA (ts/eta-service.ts); one is made on the broker's database by default. */
   eta?: EtaService;
+  /** The web chat (/api/chats*); without it those routes answer 404. */
+  chats?: Chats;
   /**
    * Reload the identities into Auth, resolving once a reload that reads them after the call is
    * applied (serve: its IdentityReloader, which also calls passwordsChanged). By default a direct load.
@@ -190,6 +193,7 @@ export type DashboardOptions = {
 };
 
 export class Dashboard {
+  private readonly chats?: Chats;
   /** Open SSE streams per pool: "" for operator sessions, the app name for an app credential. */
   private streams = new Map<string, number>();
   /** Open SSE streams by session digest, so signing out closes them at once. */
@@ -211,6 +215,7 @@ export class Dashboard {
     this.pingMs = options.pingMs ?? PING_MS;
     this.backlog = options.backlog ?? STREAM_BACKLOG;
     this.configuredLabel = options.coordinatorLabel;
+    this.chats = options.chats;
     this.telegram = options.telegram;
     this.gate = options.gate ?? new PublicWriteGate();
     this.etaService = options.eta;
@@ -620,7 +625,7 @@ export class Dashboard {
     }
     const session = await this.session(request);
     if (!session) throw new RequestError(401, "Sign in first");
-    if (path === "/api/stream" && method === "GET") return this.stream(request, server, { sessionDigest: session.digest });
+    if (path === "/api/stream" && method === "GET") return this.stream(request, server, { sessionDigest: session.digest, actor: session.actor });
     const result = await this.route(method, path, url.searchParams, request, session, ip);
     if (result instanceof Response) {
       if (session.setCookie) result.headers.set("set-cookie", session.setCookie);
@@ -759,8 +764,42 @@ export class Dashboard {
     if (path === "/api/usage/refresh" && post) return this.broker.refreshUsage();
     m = /^\/api\/actors\/([^/]+)\/reset-session$/.exec(path);
     if (m && post) return this.broker.resetSession(this.actor(segment(m[1])));
+    if (path === "/api/chat-settings" || path === "/api/chats" || path.startsWith("/api/chats/")) {
+      return this.chatRoute(method, path, params, request, admin);
+    }
     if (path === "/api/notifications" || path.startsWith("/api/notifications/")) {
       return this.notifications(method, path, params, request);
+    }
+    throw new RequestError(404, "Unknown endpoint");
+  }
+
+  /** The web chat (ts/chats.ts): every chat belongs to the signed-in admin; switched off, only its settings exist. */
+  private async chatRoute(method: string, path: string, params: URLSearchParams, request: Request, admin: string): Promise<unknown> {
+    const chats = this.chats;
+    if (!chats) throw new RequestError(404, "Unknown endpoint");
+    const get = method === "GET", post = method === "POST";
+    if (path === "/api/chat-settings") {
+      if (get) return chats.settings();
+      if (method === "PUT") return chats.setSettings(await this.json(request), admin);
+      throw new RequestError(404, "Unknown endpoint");
+    }
+    if (path === "/api/chats" && get) {
+      return chats.list(admin, { q: params.get("q"), limit: intParam(params, "limit", 50, 200)!, before: params.get("before") });
+    }
+    if (path === "/api/chats" && post) return chats.create(admin, await this.json(request));
+    if (path === "/api/chats/workers" && get) return chats.workers();
+    const m = /^\/api\/chats\/([^/]+)(?:\/(messages|stop|retry|edit))?$/.exec(path);
+    const chat = m && segment(m[1]), action = m?.[2];
+    if (chat && !action) {
+      if (get) return chats.read(admin, chat, { before: intParam(params, "before", null, 2 ** 31 - 1), limit: intParam(params, "limit", 100, 200)! });
+      if (method === "PATCH") return chats.update(admin, chat, await this.json(request));
+      if (method === "DELETE") return chats.remove(admin, chat);
+    }
+    if (chat && post) {
+      if (action === "messages") return chats.post(admin, chat, await this.json(request));
+      if (action === "stop") return chats.stopAnswer(admin, chat, await this.json(request));
+      if (action === "retry") return chats.retry(admin, chat);
+      if (action === "edit") return chats.edit(admin, chat, await this.json(request));
     }
     throw new RequestError(404, "Unknown endpoint");
   }
@@ -1066,7 +1105,12 @@ export class Dashboard {
           } catch { cleanup(); }
         };
         const unsubscribe = this.broker.subscribe((kind, data, creator) => {
-          if ("creator" in viewer && creator !== viewer.creator) return;
+          if (kind === "chat") {
+            // Only for the pages of the chat's admin. A page that reads slowly misses running text (it
+            // sees the gap and fetches the chat) long before its stream, tickets included, is dropped.
+            if (!("actor" in viewer) || creator !== viewer.actor) return;
+            if ((data as { type: string }).type === "delta" && (controller.desiredSize ?? 0) < this.backlog / 2) return;
+          } else if ("creator" in viewer && creator !== viewer.creator) return;
           write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`);
         });
         const sessionDigest = "sessionDigest" in viewer ? viewer.sessionDigest : undefined;

@@ -40,6 +40,11 @@ export const ACTOR_COLUMNS: readonly { table: string; column: string }[] = [
   { table: "identities", column: "revoked_by" },
   { table: "revoked_keys", column: "actor" },
   { table: "dashboard_sessions", column: "actor" },
+  // The web chat (migration 23): the admin a chat belongs to, the worker it was given to and the one answering it.
+  { table: "chats", column: "owner" },
+  { table: "chats", column: "chosen_worker" },
+  { table: "chats", column: "worker" },
+  { table: "chat_messages", column: "worker" },
 ];
 
 /**
