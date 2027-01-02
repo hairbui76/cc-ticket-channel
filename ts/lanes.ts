@@ -62,7 +62,8 @@ function memAvailableMb(): number | undefined {
   } catch { return undefined; }
 }
 
-const machine: Readings = { freeMb: memAvailableMb, load: () => loadavg()[0]!, cpus: availableParallelism };
+/** This machine's readings. The process tests replace them. */
+export const machine: Readings = { freeMb: memAvailableMb, load: () => loadavg()[0]!, cpus: availableParallelism };
 
 type QuotaWindow = { id: string; label: string; used_percent: number; resets_at?: string | null };
 

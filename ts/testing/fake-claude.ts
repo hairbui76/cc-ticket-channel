@@ -2,6 +2,7 @@
 // shapes verified on Claude Code 2.1.336 (see ts/claude-headless.ts and
 // ts/testing/fixtures/claude-stream.jsonl). It logs its argv and pid to FAKE_CLAUDE_LOG (one JSON
 // line per start and per user message) and acts on words in each user message:
+//   "crash"       writes a line to stderr and exits 3 in the middle of the turn;
 //   "slow"        the turn takes FAKE_CLAUDE_SLOW_MS (default 60 s) before answering;
 //   "grandchild"  starts `sleep 300` in the background (same process group) and writes its pid
 //                 to FAKE_CLAUDE_GRANDCHILD;
@@ -177,6 +178,10 @@ async function turn(text: string) {
     stop_reason: "end_turn", type: "message", usage: usage(10, 1), content: [{ type: "text", text: said }] },
     parent_tool_use_id: null, timestamp: new Date().toISOString() });
   if (text.includes("progress")) say(`Progress report: ${text}`);
+  if (text.includes("crash")) {
+    process.stderr.write("fatal: the session broke\n");
+    process.exit(3);
+  }
   if (text.includes("stubafter")) say("Waiting on tests.");
   const told = text.includes("askmaster") || text.includes("cistatus") || text.includes("searchtickets") ? await askThroughRelay(text) : [];
   if (text.includes("grandchild")) {
@@ -300,7 +305,7 @@ lines.on("line", raw => {
   try { line = JSON.parse(raw); } catch { return; }
   if (line?.type !== "user" || typeof line.message?.content !== "string") return;
   pending++;
-  if (process.env.FAKE_CLAUDE_LOG_RECEIVED === "1") log({ event: "received", text: line.message.content });
+  if (process.env.FAKE_CLAUDE_LOG_RECEIVED === "1") log({ event: "received", session, text: line.message.content });
   queue = queue.then(() => turn(line.message.content));
 });
 lines.on("close", () => { closed = true; void queue.then(async () => {

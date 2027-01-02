@@ -42,8 +42,8 @@ export class FakeBroker {
   readonly meCalls: Record<string, string>[] = [];
   /** When set, upgrades are refused with this status and JSON body. */
   rejectUpgrade?: { status: number; json: unknown };
-  /** run: the claim answer's run (Goal 12); a ticket without one is claimed as an older broker does, with no run. */
-  readonly tickets = new Map<string, { body: string; status: string; run?: unknown }>();
+  /** paths and continue_of are what list_tasks tells. run: the claim answer's run (Goal 12); a ticket without one is claimed as an older broker does, with no run. */
+  readonly tickets = new Map<string, { body: string; status: string; run?: unknown; paths?: string[]; continue_of?: string }>();
   private waiters: { test: () => boolean; resolve: () => void }[] = [];
   private nextMessage = 1;
   private readonly pongs = new Map<string, { socket: Connection["socket"]; received: () => void }>();
@@ -145,6 +145,11 @@ export class FakeBroker {
       case "finish_task":
         if (ticket) ticket.status = String(body.status);
         return { id, status: body.status };
+      case "list_tasks": {
+        const offset = Number(body.offset ?? 0);
+        return { tasks: [...this.tickets].reverse().slice(offset, offset + Number(body.limit ?? 50)).map(([id, { status, paths, continue_of }]) =>
+          ({ id, status, paths: paths ?? [], continue_of: continue_of ?? null })) };
+      }
       case "reply":
         return { id: this.nextMessage++, at: new Date().toISOString() };
       default:
@@ -204,8 +209,8 @@ export class FakeBroker {
     this.push({ kind: "usage_refresh", request_id });
   }
 
-  assign(worker: string, id: string, body: string, run?: unknown) {
-    this.tickets.set(id, { body, status: "queued", ...(run !== undefined ? { run } : {}) });
+  assign(worker: string, id: string, body: string, run?: unknown, listed: { paths?: string[]; continue_of?: string } = {}) {
+    this.tickets.set(id, { body, status: "queued", ...(run !== undefined ? { run } : {}), ...listed });
     this.push({ kind: "assigned", id, worker, status: "queued" });
   }
 
