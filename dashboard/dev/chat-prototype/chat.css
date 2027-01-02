@@ -70,7 +70,7 @@ a.button { text-decoration: none; }
 .wc-crumb:hover { color: var(--ink); text-decoration: underline; }
 .wc-stop-thread { margin-inline-start: auto; flex: none; }
 .wc-log-wrap { position: relative; flex: 1; min-height: 0; }
-.wc-log { height: 100%; overflow-y: auto; overflow-x: hidden; outline: 0; scrollbar-width: thin; }
+.wc-log { height: 100%; overflow-y: auto; scrollbar-gutter: stable; overflow-x: hidden; outline: 0; scrollbar-width: thin; }
 .wc-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; max-width: 792px; margin: 0 auto; padding: 16px 24px 32px; }
 .wc-jump { position: absolute; inset: auto 20px 12px auto; border-radius: 50%; box-shadow: var(--shadow); }
 .wc-empty { min-height: 100%; display: grid; align-content: center; justify-items: center; gap: 10px; padding: 24px; text-align: center; max-width: 560px; margin: 0 auto; }
@@ -147,8 +147,8 @@ a.button { text-decoration: none; }
 [data-state="done"] > .wc-agent-dot { background: var(--online); }
 .wc-agent-line { grid-column: 2; color: var(--ink-2); font-size: 0.87rem; }
 
-/* Composer */
-.wc-composer { width: 100%; max-width: 792px; margin: 0 auto; padding: 0 24px 10px; }
+/* Composer: as wide as the messages, which leave room for a scrollbar (--wc-sb, set by chat.js). */
+.wc-composer { --wc-room: calc(100% - var(--wc-sb, 0px)); width: min(792px, var(--wc-room)); margin: 0 auto 0 max(0px, (var(--wc-room) - 792px) / 2); padding: 0 24px 10px; }
 .wc-field { border: 1px solid var(--line-strong); border-radius: 16px; background: var(--surface); padding: 6px; box-shadow: var(--shadow); }
 .wc-field:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
 .wc-field textarea { display: block; border: 0; background: none; resize: none; outline: 0; padding: 8px 10px; min-height: 42px; line-height: 1.5; font-size: 1.04rem; }

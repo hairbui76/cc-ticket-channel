@@ -145,6 +145,17 @@ A worker can ask master a question about its running ticket (Goal 12). The worke
 
 The code is in `questions.js` and `questions.css`; the hooks in `app.js` and `index.html` are marked `g12 questions`. The mock has questions on `dashboard-ui` (one answered, one open whose body contains markup), `ssl-renew` (open, past its wait), `pg-migrate` (answered by the operator) and `ws-presence` (closed). The claim on `ssl-renew` dropped its requested model. Like the broker, the mock closes a ticket's open question on finish, Stop and Reset. Tests are in `ts/dashboard-questions.test.ts`.
 
+## Tickets board
+
+`board.js` draws the board and its side panel, `board-model.js` decides what goes where (pure functions), and `markdown.js` formats results and bodies. The hooks in `app.js` and `index.html` are marked `board`. The list view is unchanged, and both views share the detail (`renderDetail`).
+
+- **Data.** The board loads all open tickets (queued, blocked, running, not acknowledged) in pages of 200, and closed ones 20 at a time. After an event it reads only the tickets the event names, or everything when there are more than 12. It reads all open tickets and the newest closed page of each status again every 5 minutes, when the tab opens after events it did not read, and after a reconnect. The API has no owner on ticket rows, so the owner comes from `assigned` events.
+- **Columns.** Every ticket has exactly one column (`columnOf`); an unknown status goes to **Needs you**, so no ticket disappears.
+- **Drawing.** Nodes are keyed and only changed ones are touched. A live change waits while the pointer moves over the board, at most 5 s.
+- **Saved.** `localStorage` keeps the view (`tc-tickets-view`) and the lanes (`tc-board-group`). Filters are in the hash: `#tickets/<id>?show=needs&type=codex&goal=…&worker=…&owner=…&q=…&group=worker`. A plain `#tickets` keeps the current ones.
+
+Tests are in `ts/dashboard-board.test.ts`.
+
 ## Identities
 
 The **Identities** tab (shown to the signed-in admin) lists every identity from `GET /api/identities`:
@@ -196,6 +207,7 @@ MOCK_COORDINATOR=master bun dashboard/dev/mock-server.mjs
 | `--admin ID` | `owner` (or `$MOCK_ADMIN`) | The admin that can sign in |
 | `--password P` | `mock-owner-password` (or `$MOCK_PASSWORD`) | That admin's password |
 | `--no-simulate` | off | Turn off simulated worker activity |
+| `--heavy` | off | Add a large data set: about 2,400 tickets, 159 of them queued and mostly parts of one goal |
 | `MOCK_TELEGRAM_FILE=1` | off | Show a file-configured bot and group recipient |
 | `--coordinator-label NAME` | Coordinator ID (or `$TICKET_COORDINATOR_LABEL`) | Coordinator display name |
 

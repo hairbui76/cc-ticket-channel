@@ -40,12 +40,10 @@ function progress(h, label, fraction) {
   });
 }
 
-export function ticketEta(h, ticket, now, expanded) {
+/** How far a running ticket is against its estimate: {text, fraction, overtime, low, high}, or null without one. */
+export function etaState(ticket, now) {
   const eta = ticket.eta;
   if (!eta || !Number.isFinite(eta.p50_ms) || !Number.isFinite(eta.p80_ms)) return null;
-  if (ticket.status === "queued" || ticket.status === "blocked") {
-    return h("span", { class: "ticket-eta", text: `~${range(eta.p50_ms, eta.p80_ms)}` });
-  }
   if (ticket.status !== "running" || ticket.claimed_at == null) return null;
   const elapsed = Math.max(0, now - new Date(ticket.claimed_at).getTime());
   if (!Number.isFinite(elapsed)) return null;
@@ -58,7 +56,18 @@ export function ticketEta(h, ticket, now, expanded) {
   const text = overtime
     ? `Overtime +${Math.ceil((elapsed - eta.p80_ms) / MINUTE)} min`
     : `About ${range(low, high)} left`;
-  const fraction = eta.p80_ms > 0 ? elapsed / eta.p80_ms : 1;
+  return { text, fraction: eta.p80_ms > 0 ? elapsed / eta.p80_ms : 1, overtime, low, high };
+}
+
+export function ticketEta(h, ticket, now, expanded) {
+  const eta = ticket.eta;
+  if (!eta || !Number.isFinite(eta.p50_ms) || !Number.isFinite(eta.p80_ms)) return null;
+  if (ticket.status === "queued" || ticket.status === "blocked") {
+    return h("span", { class: "ticket-eta", text: `~${range(eta.p50_ms, eta.p80_ms)}` });
+  }
+  const running = etaState(ticket, now);
+  if (!running) return null;
+  const { text, fraction, overtime, low, high } = running;
   const clock = finishClock(now, low, high, overtime);
   const clockId = `finish-clock-${ticket.id}`;
   return h("div", { class: overtime ? "ticket-eta overtime" : "ticket-eta", title: clock },

@@ -18,6 +18,8 @@ import { createTicketsAdminUI, isFinished, needsAck } from "./tickets-admin.js";
 import { createTiersUI } from "./tiers.js"; // g11 tiers
 import { createQuestionsUI } from "./questions.js"; // g12 questions
 import { createIdentitiesUI, retryText } from "./identities.js"; // identities
+import { createBoardUI } from "./board.js"; // board
+import { splitHash } from "./board-model.js"; // board
 
 import { appGoalRow, goalRow, groupGoals, ticketEta } from "./eta.js";
 
@@ -329,7 +331,8 @@ const leasesUI = createLeasesUI({ h, $, api, toast, confirmDialog, go, name, abs
   assignExtras: worker => tiersUI.assignBody(worker) }); // g11 tiers: a lease follow-up keeps the tier
 // g10 admin: reassign and cancel a queued ticket, their event text and the stopped worker state live in tickets-admin.js.
 const adminUI = createTicketsAdminUI({ h, $, api, toast, confirmDialog, name, statusPill, fail, state, leasesUI,
-  reloadDetail: id => loadDetail(id), refresh: () => Promise.all([loadOverview(), state.view === "tickets" ? loadTickets(true) : null]) });
+  reloadDetail: id => loadDetail(id),
+  refresh: () => Promise.all([loadOverview(), state.view === "tickets" ? loadTickets(true) : null]) });
 // g11 tiers: the tier, model and effort of a ticket (forms, list, detail), Settings → Model tiers and Usage by tier live in tiers.js.
 const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
   kindOf: id => actorTag(id, actorStatus(id), state.sessions.find(s => s.actor === id) ?? null).tag,
@@ -338,6 +341,11 @@ const tiersUI = createTiersUI({ h, $, api, toast, fail, name, state,
 // g12 questions: ask_master questions (detail section and answer form, list chip, Overview row, event text) live in questions.js.
 const questionsUI = createQuestionsUI({ h, api, toast, name, timeElement,
   reloadDetail: id => loadDetail(id), rerender: ticket => questionsUI.refreshSection(ticket) });
+// board: the Tickets tab's board, its filters and the order of the side panel live in board.js; the list stays here.
+const boardUI = createBoardUI({ h, svg, $, api, query, fail, name, relative, timeElement, statusPill, go, state, questionsUI, adminUI, readSetting, writeSetting,
+  typeOf: id => actorTag(id, actorStatus(id), state.sessions.find(s => s.actor === id) ?? null).tag,
+  goals: () => goalData, phone: MOBILE, reducedMotion, redrawDetail: () => renderDetail(),
+  showList: () => { renderTicketFilters(); refreshTicketView().catch(fail); } });
 // identities: the Identities tab, its dialogs and the account's "Change password" live in identities.js.
 const identitiesUI = createIdentitiesUI(api, h, { $, toast, confirmDialog, fail, relative, absolute,
   me: () => ({ admin: state.admin, coordinator: state.me.actor }), resetSession: actor => resetSession(actor),
@@ -469,13 +477,16 @@ const refreshOverviewSoon = debounce(() => loadOverview().catch(fail), 400);
 const refreshTicketsSoon = debounce(() => {
   if (state.view === "tickets" && !$("app").hidden) refreshTicketView().catch(fail);
 }, 400);
+const refreshGoalsSoon = debounce(() => { if (boardUI.active()) loadGoals().catch(fail); }, 2000); // board
 const refreshSessionsSoon = debounce(() => loadSessions().then(renderCurrent).catch(fail), 400);
 const refreshModelConfigsSoon = debounce(loadModelConfigs, 300);
 
 function onEvent(event) {
   markUpdated();
   refreshOverviewSoon();
-  if (state.view === "tickets") refreshTicketsSoon();
+  boardUI.onEvent(event); // board
+  if (boardUI.active()) refreshGoalsSoon();
+  else if (state.view === "tickets") refreshTicketsSoon();
   if (event.ticket_id && event.ticket_id === state.tickets.selected) loadDetail(event.ticket_id).catch(fail);
   if (["presence", "session_reset", "session_rejected"].includes(event.kind)) refreshSessionsSoon();
   if (event.kind === "model_config_set") refreshModelConfigsSoon();
@@ -563,7 +574,7 @@ async function loadOverview() {
   await loadCi(); // g20 ci
   markUpdated();
   if (state.view === "overview") renderOverview();
-  if (state.view === "tickets") renderChips();
+  if (state.view === "tickets") { renderChips(); boardUI.draw(); } // board: the workers' state
   if (state.view === "workers") renderWorkers();
   if (state.view === "chat") renderChat();
   fillWorkerSelects();
@@ -628,8 +639,9 @@ $("refresh").addEventListener("click", () => refreshAll().then(() => toast("Refr
 // ------------------------------------------------------------------ routing
 
 function route() {
-  const { id: view, label } = dashboardSection(location.hash);
-  const [, ...rest] = location.hash.replace(/^#/, "").split("/");
+  const { path, search } = location.hash.startsWith("#tickets") ? splitHash(location.hash) : { path: location.hash, search: "" }; // board: its filters
+  const { id: view, label } = dashboardSection(path);
+  const [, ...rest] = path.replace(/^#/, "").split("/");
   const argument = rest.length ? decodeURIComponent(rest.join("/")) : null;
   const prices = view === "settings" && argument === "prices";
   const tiers = view === "settings" && argument === "tiers"; // g11 tiers
@@ -642,25 +654,31 @@ function route() {
     if (selected) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
+  const onBoard = boardUI.active() && view === "tickets"; // board: it keeps its place behind a ticket
   state.view = view;
   $("mobile-title").textContent = label; // g9 home: the app icon beside it links to Overview
   if (MOBILE.matches) {
     setMobileDrawer("nav");
-    window.scrollTo(0, 0);
+    if (!onBoard) window.scrollTo(0, 0);
   }
   for (const link of document.querySelectorAll(".tabs a")) {
     if (link.dataset.tab === state.view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   for (const section of document.querySelectorAll(".view")) section.hidden = section.id !== `view-${state.view}`;
+  if (view !== "tickets") boardUI.leave(); // board
   if (state.view === "tickets") {
     const selected = argument && TICKET_ID.test(argument) ? argument : null;
     // A newly chosen ticket is brought into view once its detail renders (narrow screens).
-    if (selected && selected !== state.tickets.selected) state.tickets.reveal = true;
+    const another = selected !== state.tickets.selected;
+    if (selected && another) state.tickets.reveal = true;
     state.tickets.selected = selected;
     renderTicketFilters();
-    refreshTicketView().catch(fail);
-    if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
+    boardUI.enter(search); // board
+    if (boardUI.active()) loadGoals().catch(fail);
+    else refreshTicketView().catch(fail);
+    if (selected && another && boardUI.active()) renderDetail(); // board: never the last ticket's actions under the new address
+    if (selected) loadDetail(selected).catch(fail);
     else renderDetail();
   } else if (state.view === "chat") {
     selectPeer(argument).catch(fail);
@@ -694,7 +712,7 @@ function go(hash) {
 
 function renderCurrent() {
   if (state.view === "overview") renderOverview();
-  else if (state.view === "tickets") { renderChips(); renderTickets(); renderDetail(); }
+  else if (state.view === "tickets") { renderChips(); renderTickets(); boardUI.tick(); renderDetail(); }
   else if (state.view === "workers") renderWorkers();
   else if (state.view === "chat") renderChat();
   else if (state.view === "history") renderHistory();
@@ -718,12 +736,12 @@ function renderOverview() {
   $("kpis").replaceChildren(...tiles.map(tile => h("button", {
     class: "kpi", type: "button", dataset: { tone: tile.status },
     "aria-label": `${tile.label}: ${tile.value}. View tickets.`,
-    onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; go("#tickets"); },
+    onClick: () => { state.tickets.status = tile.status; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; boardUI.showStatus(tile.status); go("#tickets"); },
   }, h("span", { class: "kpi-label", text: tile.label }), h("span", { class: "kpi-value", text: tile.value }),
   h("span", { class: "kpi-hint", text: "View tickets" }))));
 
   const questionsRow = questionsUI.attentionRow(data.open_questions, () => { // g12 questions: open questions sit on running tickets
-    state.tickets.status = "running"; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; go("#tickets");
+    state.tickets.status = "running"; state.tickets.worker = ""; state.tickets.q = ""; state.tickets.goal = ""; boardUI.showStatus("question"); go("#tickets");
   });
   $("attention").replaceChildren(...(questionsRow ? [questionsRow] : []), ...(data.attention.length ? data.attention.map(item => h("li", {},
     h("button", { class: "row-button", type: "button", onClick: () => go(`#tickets/${encodeURIComponent(item.ticket_id)}`) },
@@ -935,6 +953,7 @@ async function loadGoals() {
   if (request !== goalRequest) return;
   goalData = data;
   renderGoals();
+  boardUI.draw(); // board: goal lanes show their progress
 }
 
 // cs0-7: an app's goals (its rounds) share one collapsed row, expanded on click; the open apps are kept per tab.
@@ -962,11 +981,12 @@ function renderGoals() {
 }
 
 function refreshTicketView() {
-  return Promise.all([loadGoals().catch(fail), loadTickets(true)]);
+  return Promise.all([loadGoals().catch(fail), boardUI.active() ? boardUI.sync() : loadTickets(true)]); // board
 }
 
 let ticketRequest = 0;
 async function loadTickets(reset) {
+  if (boardUI.active()) return; // board: it reads its own tickets
   const t = state.tickets;
   const request = ++ticketRequest;
   // g12 questions: the open-question chips. The list never waits for them: drawn again when they arrive changed.
@@ -987,6 +1007,7 @@ function resultCell(ticket) {
 }
 
 function renderTickets() {
+  if (boardUI.active()) return; // board
   const t = state.tickets;
   const now = t.clockOffset == null ? Date.now() : performance.now() + t.clockOffset;
   const rows = $("ticket-rows");
@@ -1041,13 +1062,15 @@ function renderTickets() {
 
 let detailRequest = 0;
 async function loadDetail(id) {
-  const request = ++detailRequest;
   // g12 questions: the Questions section. The detail never waits for it: only that section is drawn again, in place,
   // when the questions arrive changed while this ticket's detail is shown (the message composer, its text, focus and a
   // pending send are left alone); a failed call leaves the detail (and the last questions) as they are.
   questionsUI.load(id).then(changed => {
     if (changed && state.tickets.selected === id && state.tickets.detail?.ticket?.id === id) questionsUI.refreshSection(id);
   }, () => {});
+  // board: an action on another ticket reads that one again, and must not cancel the reading of the open one.
+  if (state.tickets.selected !== id) { if (boardUI.active()) await boardUI.refetch([id]); return; }
+  const request = ++detailRequest;
   try {
     // cs0-7: the ticket's files come from their own route; a broker without it (or a failed call) shows none.
     const files = api(`/api/tickets/${encodeURIComponent(id)}/files`).then(data => data?.files ?? [], () => []);
@@ -1056,11 +1079,13 @@ async function loadDetail(id) {
     if (request !== detailRequest || state.tickets.selected !== id) return;
     state.tickets.detail = detail;
     adminUI.onDetail(detail.ticket); // g10 admin
+    if (boardUI.active()) boardUI.take(detail.ticket); // board
   } catch (error) {
+    if (state.tickets.selected !== id) return;
     if (error.status === 404) { state.tickets.detail = null; toast(`Ticket ${id} was not found`, "error"); go("#tickets"); return; }
     throw error;
   }
-  renderDetail();
+  renderDetail(true);
   renderTickets();
 }
 
@@ -1088,13 +1113,16 @@ function timelineItems(detail) {
   return items.sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""));
 }
 
-function renderDetail() {
+/** loaded: the detail was just read. The board's panel is otherwise drawn again only when it has something new. */
+function renderDetail(loaded = false) {
   const panel = $("ticket-detail");
   const t = state.tickets;
-  const detail = t.detail && t.detail.ticket.id === t.selected ? t.detail : null;
+  const onBoard = boardUI.active(); // board
+  const detail = t.detail && t.detail.ticket.id === t.selected ? t.detail : onBoard && t.selected ? boardUI.partial(t.selected) : null;
   panel.hidden = !t.selected;
   panel.parentElement.classList.toggle("open", Boolean(t.selected));
-  if (!t.selected) return;
+  if (!t.selected) { boardUI.panelChanged(null); return; }
+  if (onBoard && !boardUI.panelChanged(detail, loaded)) return;
   if (!detail) { panel.replaceChildren(h("p", { class: "muted", text: "Loading…" })); return; }
   const ticket = detail.ticket;
   const finished = isFinished(ticket.status); // g10 admin: cancelled is finished too
@@ -1106,30 +1134,20 @@ function renderDetail() {
   const send = h("button", { class: "button primary small", type: "submit", text: sendLabel(worker) });
   const timeline = timelineItems(detail);
   const refocus = questionsUI.keepFocus(); // g12 questions: a re-render keeps a focused answer box
-  // replaceChildren turns null into the text "null": leave out the sections a ticket does not have.
-  panel.replaceChildren(...[
-    h("div", { class: "detail-head" },
-      h("div", {},
-        h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
-          onClick: () => { t.returnTo = ticket.id; go("#tickets"); } }),
-        h("h3", { id: "detail-title", tabindex: "-1", text: ticket.id }),
-        h("div", { class: "detail-meta" }, statusPill(ticket.status),
-          waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
-          h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
-          ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
-      h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
-    ticketTokenBreakdown(ticket.tokens),
-    ...tiersUI.detailSection(ticket), // g11 tiers and g15 follow-up
-    leasesUI.ticketSection(ticket), // g8 leases
-    h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
-    filesSection(ticket.id, detail.files), // cs0-7 ticket files
-    questionsUI.detailSection(ticket), // g12 questions: each question, its times, status and answer; an answer box while open
-    finished && (ticket.status !== "cancelled" || ticket.result) ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null, // g10 admin
-    h("section", {}, h("h4", { text: "Timeline" }), timeline.length
+  // The sections the list's detail and the board's panel share; each puts them in its own order.
+  const parts = {
+    waiting: waitingOn(ticket) ? h("span", { class: "waiting-on", text: waitingOn(ticket) }) : null, // g20 depends_on
+    tokens: ticketTokenBreakdown(ticket.tokens),
+    tiers: tiersUI.detailSection(ticket), // g11 tiers and g15 follow-up
+    lease: leasesUI.ticketSection(ticket), // g8 leases
+    files: filesSection(ticket.id, detail.files), // cs0-7 ticket files
+    questions: questionsUI.detailSection(ticket), // g12 questions: each question, its times, status and answer; an answer box while open
+    result: finished && (ticket.status !== "cancelled" || Boolean(ticket.result)), // g10 admin
+    timeline: h("section", {}, h("h4", { text: "Timeline" }), timeline.length
       ? h("ol", { class: "timeline" }, timeline.map(item => h("li", { dataset: { kind: item.kind, status: item.status ?? "" } },
         h("span", { text: item.text }), item.at ? timeElement(item.at, absolute(item.at)) : null)))
       : h("p", { class: "muted small", text: "No events recorded." })),
-    h("div", { class: "actions" },
+    actions: h("div", { class: "actions" },
       needsAck(ticket) ? h("button", { class: "button primary small", type: "button", text: "Acknowledge", // g10 admin: needsAck
         onClick: event => acknowledge(ticket.id, event.currentTarget) }) : null,
       ticket.status === "cancelled" ? h("span", { class: "muted small" }, "Cancelled ", timeElement(ticket.finished_at)) // g10 admin: no ack
@@ -1139,10 +1157,28 @@ function renderDetail() {
         onClick: () => openTicketDialog({ id: retryId(ticket.id), worker: ticket.worker, body: ticket.body, tier: ticket.tier }) }), // g11 tiers: keep the tier
       h("button", { class: "button ghost small", type: "button", text: `Chat with ${name(ticket.worker)}`,
         onClick: () => go(`#chat/${encodeURIComponent(ticket.worker)}`) })),
-    h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
+    message: h("form", { class: "ticket-message", onSubmit: event => sendTicketMessage(event, ticket, body, send) },
       h("label", { for: "detail-message", text: `Message ${name(ticket.worker)} about this ticket` }),
       body,
       h("div", { class: "composer-row" }, h("span", { class: "muted small", text: `${name(state.me.actor)} also gets a note.` }), send)),
+  };
+  if (onBoard) { boardUI.showPanel(detail, parts); refocus(); t.reveal = false; return; } // board
+  // replaceChildren turns null into the text "null": leave out the sections a ticket does not have.
+  panel.replaceChildren(...[
+    h("div", { class: "detail-head" },
+      h("div", {},
+        h("button", { class: "button ghost small stacked-only", type: "button", text: "\u2190 Back to list",
+          onClick: () => { t.returnTo = ticket.id; go("#tickets"); } }),
+        h("h3", { id: "detail-title", tabindex: "-1", text: ticket.id }),
+        h("div", { class: "detail-meta" }, statusPill(ticket.status), parts.waiting,
+          h("span", {}, "Worker ", h("strong", { text: name(ticket.worker) })),
+          ticket.created_at ? h("span", {}, "Assigned ", timeElement(ticket.created_at)) : h("span", { text: "Legacy ticket, no times" }))),
+      h("button", { class: "button ghost small", type: "button", "aria-label": "Close details", text: "Close", onClick: () => go("#tickets") })),
+    parts.tokens, ...parts.tiers, parts.lease,
+    h("section", {}, h("h4", { text: "Body" }), h("pre", { class: "box", text: ticket.body })),
+    parts.files, parts.questions,
+    parts.result ? h("section", {}, h("h4", { text: "Result" }), h("pre", { class: "box", text: ticket.result ?? "(none)" })) : null,
+    parts.timeline, parts.actions, parts.message,
   ].filter(Boolean));
   refocus(); // g12 questions
   if (t.reveal) {
@@ -2920,7 +2956,7 @@ window.addEventListener("resize", debounce(() => { if (state.view === "usage") r
 const refreshTokensSoon = debounce(() => {
   if (state.view === "usage") loadTokens();
   if (state.view === "tickets") {
-    refreshTicketsSoon();
+    if (!boardUI.active()) refreshTicketsSoon(); // board: its cards show no tokens
     if (state.tickets.selected) loadDetail(state.tickets.selected).catch(fail);
   }
 }, 350);

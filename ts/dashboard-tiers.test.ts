@@ -386,7 +386,7 @@ describe("hooks", () => {
       "assignExtras: worker => tiersUI.assignBody(worker) }); // g11 tiers",
       "tiersUI.onEvent(event); // g11 tiers",
       "tiersUI.listBits(ticket), // g11 tiers",
-      "...tiersUI.detailSection(ticket), // g11 tiers",
+      "tiers: tiersUI.detailSection(ticket), // g11 tiers",
       "tiersUI.resetAssign({ tier }); // g11 tiers",
       "tiersUI.refreshAssign(); // g11 tiers",
       "...tiersUI.assignBody(worker) } }); // g8 leases: paths; g11 tiers",

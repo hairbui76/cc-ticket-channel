@@ -298,6 +298,8 @@ export function createQuestionsUI(ctx) {
             h("span", { class: "row-title", text: text.title }),
             h("span", { class: "row-sub", text: text.detail }))));
     },
+    /** board: the open question of a ticket (after loadOpen), or null. */
+    openOf: ticket => open.get(ticket) ?? null,
     eventText: event => questionEventText(event, name),
     droppedText,
   };

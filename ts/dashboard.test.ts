@@ -125,12 +125,12 @@ describe("static UI", () => {
 
   test("index.html loads its assets from the same origin", async () => {
     const assets = [...index.matchAll(/(?:src|href)="([^"#][^"]*)"/g)].map(match => match[1]).filter(ref => ref !== "https://t.me/BotFather");
-    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "eta.css", "favicon-32.png", "favicon.svg", "home.css", "identities.css", "leases.css",
+    expect([...new Set(assets)].sort()).toEqual(["app.css", "app.js", "apple-touch-icon.png", "board.css", "eta.css", "favicon-32.png", "favicon.svg", "home.css", "identities.css", "leases.css",
       "manifest.webmanifest", "questions.css", "theme.js", "tickets-admin.css", "tiers.css"]); // g12 questions: questions.css
     const types: Record<string, string> = { "app.css": "text/css", "app.js": "text/javascript", "eta.css": "text/css", "favicon.svg": "image/svg+xml",
       "leases.css": "text/css", "theme.js": "text/javascript", "home.css": "text/css", "favicon-32.png": "image/png",
       "apple-touch-icon.png": "image/png", "manifest.webmanifest": "application/manifest+json", "tickets-admin.css": "text/css",
-      "tiers.css": "text/css", "questions.css": "text/css", "identities.css": "text/css" }; // g11 tiers, g12 questions, identities
+      "tiers.css": "text/css", "questions.css": "text/css", "identities.css": "text/css", "board.css": "text/css" }; // g11 tiers, g12 questions, identities
     for (const asset of assets) {
       const response = await call(`/dashboard/${asset}`, { auth: false });
       expect(response.status).toBe(200);
@@ -138,7 +138,7 @@ describe("static UI", () => {
     }
     // Modules app.js imports are served from the same origin too.
     const imports = [...app.matchAll(/^import [^;]* from "\.\/([^"]+)";/gm)].map(match => match[1]);
-    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js", "identities.js", "eta.js"]); // g11 tiers, g12 questions, identities
+    expect(imports).toEqual(["logic.js", "leases.js", "home.js", "tickets-admin.js", "tiers.js", "questions.js", "identities.js", "board.js", "board-model.js", "eta.js"]); // g11 tiers, g12 questions, identities
     for (const module of imports) {
       const response = await call(`/dashboard/${module}`, { auth: false });
       expect(response.status).toBe(200);

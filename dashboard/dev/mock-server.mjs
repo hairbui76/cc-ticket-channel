@@ -4,7 +4,9 @@
 //
 //   [MOCK_COORDINATOR=master] bun dashboard/dev/mock-server.mjs [--port 8780] [--host 127.0.0.1] [--admin owner]
 //                                     [--password mock-owner-password] [--no-simulate] [--coordinator-label master]
+//                                     [--heavy]
 //
+// --heavy adds about 2,400 tickets in the shapes of a busy broker (heavy-fixtures.mjs).
 // Sign in with the admin's ID and password (default "owner" / "mock-owner-password"); the admin
 // "ops" has no password and cannot sign in until one is set. The Identities tab lists in-memory
 // identities (admins, coordinators, the workers below, two revoked ones: one without history that can be deleted, one with). With simulation on, workers answer chat
@@ -19,6 +21,7 @@ import { dirname, extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { acceptsNotificationSeverity, EVENT_SEVERITIES, normalizeNotificationSettings, NOTIFICATION_MINIMUMS } from "../logic.js";
+import { addHeavyFixtures } from "./heavy-fixtures.mjs";
 import { AGY_MODELS, DEFAULT_TIERS, EFFORTS, KINDS, TIERS, effective, effortFits, isAgyModel, isKind, isModelId, isTier, resolveAlias } from "../tiers.js"; // g11 tiers
 
 const { values: options } = parseArgs({ options: {
@@ -27,6 +30,7 @@ const { values: options } = parseArgs({ options: {
   admin: { type: "string", default: process.env.MOCK_ADMIN ?? "owner" },
   password: { type: "string", default: process.env.MOCK_PASSWORD ?? "mock-owner-password" },
   "no-simulate": { type: "boolean", default: false },
+  heavy: { type: "boolean", default: false },
   "coordinator-label": { type: "string", default: process.env.TICKET_COORDINATOR_LABEL ?? "" },
 } });
 const coordinatorId = process.env.MOCK_COORDINATOR?.trim() || "A";
@@ -230,7 +234,7 @@ const topics = [
   ["pg-index", "review-4", "Check the events indexes on a 1M row table"],
   ["copy-edit", "docs-3", "Copy edit README.vi.md"],
 ];
-let offset = 11 * 60 + 40;
+let offset = 17 * 60;
 for (let round = 0; round < 3; round++) {
   for (const [name, worker, body] of topics) {
     offset -= 23 + (round * 7 + name.length) % 31;
@@ -1597,6 +1601,7 @@ for (const ticket of tickets.values()) {
 const apiTicket = fixture("usage-pricing-review", coordinatorId, "Review the token-price settings", "done",
   { created: 22, claimed: 20, finished: 15, acked: 14, result: "Reviewed the mock price list." });
 mockToken(TOKEN_PROFILES[0], apiTicket.claimed_at + MINUTE, 153, apiTicket.id);
+if (options.heavy) addHeavyFixtures({ fixture, addQuestion, tickets, events, actors, coordinator: coordinatorId });
 
 if (simulate) setInterval(() => {
   mockToken(TOKEN_PROFILES[3], Date.now(), tokenSeed++);

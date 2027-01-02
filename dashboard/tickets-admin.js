@@ -204,6 +204,7 @@ export function createTicketsAdminUI(ctx) {
   }
 
   function openReassign(ticket) {
+    if (reassign.busy) { toast(`${reassign.ticket.id} is still being reassigned. Try again in a moment.`, "error"); return; }
     reassign.ticket = { id: ticket.id, worker: ticket.worker };
     reassign.choices = reassignChoices(state.overview?.workers ?? [], ticket.worker);
     $("reassign-title").textContent = `Reassign ${ticket.id}`;
@@ -242,6 +243,31 @@ export function createTicketsAdminUI(ctx) {
       for (const button of buttons) button.disabled = false;
       if ($("reassign-dialog").open) updateReassign();
     }
+  }
+
+  /**
+   * board: a waiting card dropped on a worker. The broker decides as for the dialog; when it refuses, the dialog
+   * opens with its reason, and with Force or the lease's holder where those are possible.
+   */
+  async function reassignTo(ticket, worker) {
+    if (reassign.busy || $("reassign-dialog").open) return;
+    reassign.ticket = { id: ticket.id, worker: ticket.worker };
+    reassign.choices = reassignChoices(state.overview?.workers ?? [], ticket.worker);
+    reassign.busy = true;
+    try {
+      await api(`/api/tickets/${encodeURIComponent(ticket.id)}/reassign`, { method: "POST", body: reassignBody(worker, false) });
+    } catch (error) {
+      if (error?.status === 401) throw error; // signed out: no dialog over the sign-in page
+      reassign.busy = false;
+      openReassign(ticket);
+      fillWorkers(worker);
+      showReassignError(error, worker);
+      return;
+    } finally {
+      reassign.busy = false;
+    }
+    toast(`Reassigned ${ticket.id} to ${name(worker)}`);
+    await afterChange(ticket.id);
   }
 
   function showReassignError(error, worker) {
@@ -339,6 +365,7 @@ export function createTicketsAdminUI(ctx) {
   // ---------------------------------------------------------------- hooks
 
   return {
+    openReassign, reassignTo, // board
     /** The ticket detail's admin buttons: Reassign… and Cancel ticket… for a queued ticket, nothing otherwise. */
     detailButtons(ticket) {
       const actions = ticketAdminActions(ticket?.status);

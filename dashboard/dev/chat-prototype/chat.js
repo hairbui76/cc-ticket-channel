@@ -711,11 +711,14 @@
     const jump = h("button", { type: "button", class: "button wc-icon wc-jump", "aria-label": "Go to the latest message", hidden: true, onclick: () => { scroller.scrollTop = scroller.scrollHeight; } }, icon("end"));
     scroller.addEventListener("scroll", () => { jump.hidden = nearEnd(scroller); });
     main.replaceChildren(...[head, h("div", { class: "wc-log-wrap" }, scroller, jump), box.node].filter(Boolean));
+    gutter();
     scroller.scrollTop = keepAt ?? (page === "new" ? 0 : scroller.scrollHeight);
     for (const image of scroller.querySelectorAll("img")) if (!image.complete && keepAt == null) image.addEventListener("load", () => { scroller.scrollTop = scroller.scrollHeight; });
     jump.hidden = nearEnd(scroller);
     if (focused === box.text) box.text.focus({ preventScroll: true });
   }
+  const gutter = () => { const scroller = $("log"); if (scroller) $("main").style.setProperty("--wc-sb", `${scroller.offsetWidth - scroller.clientWidth}px`); };
+  window.addEventListener("resize", gutter);
   function log(owner, project) {
     const lastUser = owner.messages.findLast(message => message.role === "user");
     return h("div", { class: "wc-column" }, owner.messages.map(message => messageNode(owner, message, message === lastUser, project)));

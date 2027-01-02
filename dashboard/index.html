@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="questions.css"><!-- g12 questions -->
   <link rel="stylesheet" href="eta.css">
   <link rel="stylesheet" href="identities.css"><!-- identities -->
+  <link rel="stylesheet" href="board.css"><!-- board -->
   <script src="theme.js"></script>
   <script type="module" src="app.js"></script>
 </head>
@@ -169,6 +170,14 @@
 
       <section id="view-tickets" class="view" aria-labelledby="h-tickets" hidden>
         <h2 id="h-tickets" class="sr-only">Tickets</h2>
+        <div class="bd-bar"><!-- board -->
+          <div id="ticket-view" class="segmented" role="group" aria-label="View">
+            <button class="segmented-option" type="button" data-view="board" aria-pressed="true">Board</button>
+            <button class="segmented-option" type="button" data-view="list" aria-pressed="false">List</button>
+          </div>
+          <div id="board-tools" class="bd-tools"></div>
+        </div>
+        <div id="board" class="bd"></div>
         <details id="goal-strip" class="goal-strip" hidden>
           <summary id="goal-summary">Goals</summary>
           <ul id="goal-list" class="goal-list"></ul>

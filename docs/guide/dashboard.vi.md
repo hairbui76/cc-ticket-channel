@@ -5,6 +5,7 @@
 Dashboard nằm ở `/dashboard/` trên broker. Chỉ admin đăng nhập được, bằng ID và mật khẩu ([Mật khẩu](identities.vi.md#mật-khẩu)).
 
 - [Các tab](#các-tab)
+- [Bảng ticket](#bảng-ticket)
 - [Mức dùng gói](#mức-dùng-gói)
 - [Refresh](#refresh)
 - [Token đã dùng](#token-đã-dùng)
@@ -16,7 +17,7 @@ Dashboard nằm ở `/dashboard/` trên broker. Chỉ admin đăng nhập đư�
 | Tab | Hiển thị gì, làm được gì |
 |---|---|
 | Overview | Số ticket, việc cần chú ý, thẻ token usage, và mức dùng gói của từng tài khoản |
-| Tickets | Ticket của mọi coordinator kèm lịch sử. **New ticket** để giao việc; ticket đang chờ có thể [giao lại hoặc hủy](coordinators.vi.md#giao-lại-hoặc-hủy-ticket-đang-chờ). |
+| Tickets | Ticket của mọi coordinator kèm lịch sử, xem dạng [bảng](#bảng-ticket) hoặc danh sách. **New ticket** để giao việc; ticket đang chờ có thể [giao lại hoặc hủy](coordinators.vi.md#giao-lại-hoặc-hủy-ticket-đang-chờ). |
 | Workers | Mỗi worker một thẻ: kết nối, tài khoản, [model và effort](workers.vi.md#model-và-effort), [sẵn sàng hay không](workers.vi.md#worker-sẵn-sàng-hay-không), lease, mức dùng, **Reset session** |
 | Leases | Các file đang được ticket giữ ([Khóa file](coordinators.vi.md#khóa-file-lease)) |
 | Chat | Nhắn cho coordinator hoặc worker, và dừng ticket đang chạy |
@@ -30,6 +31,26 @@ Trên điện thoại (màn hình hẹp hơn 720 px), dashboard có thanh ứng 
 Biểu tượng ứng dụng và tiêu đề **Ticket broker** ở đầu trang dẫn về Overview (trên điện thoại là biểu tượng trên thanh ứng dụng), và dashboard có favicon, biểu tượng màn hình chính và web app manifest. Thẻ **Token usage** trên Overview hiển thị token hôm nay và trong 7 ngày, **Spent (API key)** và **API-equivalent (estimate)** trong 7 ngày, cùng biểu đồ 7 ngày có tooltip cho từng ngày; **View usage →** mở tab Usage. Trên tab Workers, màn hình rộng hiển thị tối đa 3 thẻ mỗi hàng, và mỗi phần của thẻ (tài khoản, huy hiệu, lease, model, số đếm, mức dùng, thao tác) bắt đầu ở cùng độ cao trên mọi thẻ trong hàng. Trong **Settings → Notifications**, Cooldown, Max/min và **Save settings** nằm trên hàng tiêu đề của Notification events.
 
 Trang được dựng thế nào và cách chạy với server giả lập: [dashboard/README.md](../../dashboard/README.md) (tiếng Anh).
+
+## Bảng ticket
+
+**Board** và **List** ở đầu tab Tickets dùng để đổi cách xem; trình duyệt nhớ lựa chọn này. Khi chưa chọn, điện thoại mở danh sách, màn hình rộng hơn mở bảng. Trên bảng, mỗi ticket nằm trong một trong năm cột:
+
+| Cột | Ticket |
+|---|---|
+| Waiting | Đang chờ hoặc bị chặn. Thẻ cho biết vị trí trong hàng đợi của worker, hoặc lý do bị chặn. |
+| Running | Đang chạy, kèm thời gian đã chạy so với ước tính |
+| Needs you | Đang chạy và có câu hỏi chưa trả lời, hoặc thất bại mà chưa được xác nhận |
+| To review | Đã xong, chưa được xác nhận |
+| Done | Đã xác nhận hoặc đã hủy, mới nhất ở trên; ticket cũ hơn được tải khi bạn bấm xem thêm |
+
+- **Chồng thẻ.** Trong cột dài, từ bốn ticket giống nhau của cùng một goal được gộp thành một thẻ, ví dụ "label66 · 64 waiting on 5 workers". Bấm vào để mở ngay tại chỗ.
+- **Làn.** Menu cuối nhóm bảng theo goal, worker hoặc owner.
+- **Bộ lọc.** Các nút, menu và ô tìm kiếm thu hẹp bảng. Bộ lọc nằm trong địa chỉ trang, nên có thể lưu dấu trang hoặc gửi cho người khác.
+- **Khung ticket.** Bấm một thẻ để mở ticket bên cạnh bảng (toàn màn hình trên điện thoại), gồm câu hỏi, kết quả, hướng dẫn, file, lịch sử, các thao tác, và nút sang thẻ trước hoặc sau. Esc để đóng.
+- **Giao lại.** Khi chia làn theo worker, kéo một thẻ đang chờ sang làn của worker khác. Broker kiểm tra như với nút **Reassign**; thẻ bị từ chối vẫn ở chỗ cũ. Bằng bàn phím, bấm M trên thẻ đang chờ được chọn. Các thẻ khác không kéo được: trạng thái chỉ đổi do chính công việc hoặc do một thao tác.
+
+Các phím mũi tên, Home và End di chuyển giữa các thẻ.
 
 ## Mức dùng gói
 

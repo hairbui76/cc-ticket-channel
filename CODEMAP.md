@@ -48,10 +48,13 @@ The Bun broker persists tickets, worker sessions and events in PostgreSQL and ex
 - `dashboard/leases.js`, `dashboard/leases.css` — Lease list, assignment paths and conflicts (`createLeasesUI`).
 - `dashboard/identities.js`, `dashboard/identities.css` — Identities tab, token dialog, set/change password, revoke and delete (`createIdentitiesUI`, `actionsFor`, `deleteAction`, `passwordError`).
 - `dashboard/questions.js`, `dashboard/questions.css` — Question status, answer form and event text (`createQuestionsUI`).
+- `dashboard/board.js`, `dashboard/board.css` — Tickets board: loading, keyed drawing, filters, side panel, drag to reassign (`createBoardUI`).
+- `dashboard/board-model.js` — Pure board rules: column, title, piles, lanes, filters in the URL (`columnOf`, `pileUp`, `readFilters`).
+- `dashboard/markdown.js` — Markdown subset to DOM nodes for untrusted ticket text (`markdown`).
 - `dashboard/tickets-admin.js`, `dashboard/tickets-admin.css` — Reassign/cancel, stopped workers and related events (`createTicketsAdminUI`).
 - `dashboard/tiers.js`, `dashboard/tiers.css` — Tier settings and model/effort display (`createTiersUI`, `effective`).
 - `dashboard/manifest.webmanifest`, `dashboard/*.png`, `dashboard/favicon.svg` — Install metadata and icons.
-- `dashboard/dev/*.mjs` — Standalone mock API server and Chromium icon generator.
+- `dashboard/dev/*.mjs` — Standalone mock API server, its large data set (`heavy-fixtures.mjs`) and Chromium icon generator.
 - `dashboard/README.md` — Dashboard behavior and local development.
 
 ## Plugin, auxiliary tools and Rust

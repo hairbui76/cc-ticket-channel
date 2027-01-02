@@ -248,7 +248,8 @@ function appFunction(from: string, to: string, names: string[], result: string) 
   const end = app.indexOf(to, start);
   expect(start).toBeGreaterThanOrEqual(0);
   expect(end).toBeGreaterThan(start);
-  return (...values: unknown[]) => new Function(...names, `${app.slice(start, end)}\nreturn ${result};`)(...values);
+  const boardUI = { active: () => false }; // the list view
+  return (...values: unknown[]) => new Function("boardUI", ...names, `${app.slice(start, end)}\nreturn ${result};`)(boardUI, ...values);
 }
 // The fake API settles on this event loop. Flush its promise continuations before checking for no redraw.
 const flushQuestions = () => new Promise<void>(resolve => setImmediate(resolve));

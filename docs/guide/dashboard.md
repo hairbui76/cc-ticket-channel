@@ -5,6 +5,7 @@ English · [Tiếng Việt](dashboard.vi.md) · [README](../../README.md)
 The dashboard is at `/dashboard/` on the broker. Only an admin signs in, with ID and password ([Passwords](identities.md#passwords)).
 
 - [Tabs](#tabs)
+- [Tickets board](#tickets-board)
 - [Plan usage](#plan-usage)
 - [Refresh](#refresh)
 - [Token usage](#token-usage)
@@ -16,7 +17,7 @@ The dashboard is at `/dashboard/` on the broker. Only an admin signs in, with ID
 | Tab | What it shows and does |
 |---|---|
 | Overview | Ticket counts, what needs attention, a token usage card, and each account's plan usage |
-| Tickets | Every coordinator's tickets with their history. **New ticket** assigns one; a queued ticket can be [reassigned or cancelled](coordinators.md#reassign-or-cancel-a-queued-ticket). |
+| Tickets | Every coordinator's tickets with their history, as a [board](#tickets-board) or a list. **New ticket** assigns one; a queued ticket can be [reassigned or cancelled](coordinators.md#reassign-or-cancel-a-queued-ticket). |
 | Workers | One card per worker: connection, account, [model and effort](workers.md#model-and-effort), [availability](workers.md#availability), leases, usage, **Reset session** |
 | Leases | The files tickets have reserved ([File leases](coordinators.md#file-leases)) |
 | Chat | Write to a coordinator or worker, and stop a running ticket |
@@ -30,6 +31,26 @@ On a phone (below 720 px wide) the dashboard shows a sticky app bar. Its menu bu
 The header's app icon and **Ticket broker** title link to Overview (on a phone, the icon in the app bar), and the dashboard has a favicon, home-screen icons and a web app manifest. Overview's **Token usage** card shows tokens today and over 7 days, **Spent (API key)** and **API-equivalent (estimate)** for 7 days, and a 7-day chart with a tooltip per day; **View usage →** opens the Usage tab. On the Workers tab, wide screens show at most 3 cards per row, and each card section (account, badges, leases, model, counts, usage, actions) starts at the same height on every card in a row. In **Settings → Notifications**, Cooldown, Max/min and **Save settings** sit in the Notification events header row.
 
 How the page is built, and how to run it against a mock server: [dashboard/README.md](../../dashboard/README.md).
+
+## Tickets board
+
+**Board** and **List** at the top of the Tickets tab switch the view; the browser remembers the choice. Without a choice, a phone starts with the list and a wider screen with the board. The board puts every ticket in one of five columns:
+
+| Column | Tickets |
+|---|---|
+| Waiting | Queued or blocked. Each card says its place in the worker's queue, or why it is blocked. |
+| Running | Claimed, with the time so far against the estimate |
+| Needs you | Running with an open question, or failed and not acknowledged |
+| To review | Done and not acknowledged |
+| Done | Acknowledged or cancelled, newest first; older ones load when you ask for more |
+
+- **Piles.** In a long column, four or more similar tickets of one goal become one card, such as "label66 · 64 waiting on 5 workers". Select it to open it in place.
+- **Lanes.** The last menu groups the board by goal, worker or owner.
+- **Filters.** Chips, menus and search narrow the board. They are in the page's address, so a filtered board can be bookmarked or sent.
+- **Ticket panel.** A card opens its ticket beside the board (full screen on a phone), with its question, result, instructions, files, history and actions, and buttons for the previous and next card. Esc closes it.
+- **Reassign.** With lanes by worker, drag a waiting card to another worker's lane. The broker makes the same checks as for the **Reassign** button, and a refused card stays where it was. On the keyboard, press M on a focused waiting card. Other cards cannot be dragged: a status changes only through the work itself or an action.
+
+The arrow keys, Home and End move between cards.
 
 ## Plan usage
 
