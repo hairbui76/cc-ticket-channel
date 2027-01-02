@@ -80,7 +80,7 @@ Object.assign(machine, { freeMb: () => Number(readFileSync(${JSON.stringify(free
   return { dir, broker, free, start, heard, until, processOf, running, finishes, finished, claims };
 }
 
-for (const name of ["claude"] as const) describe(`${name} lanes`, () => {
+for (const name of ["claude", "codex"] as const) describe(`${name} lanes`, () => {
   test("three at once in processes of their own; chat reaches the named ticket; Stop ends only its ticket", async () => {
     const { broker, start, heard, processOf, running, finishes, finished, until } = lab(name);
     start(3);
@@ -169,10 +169,12 @@ for (const name of ["claude"] as const) describe(`${name} lanes`, () => {
   }, 45000);
 
   test("three agents that die at start stop the claims: the rest stays queued, with the reason", async () => {
-    const { dir, broker, start, finished, claims } = lab(name);
-    writeFileSync(join(dir, "broken"), "");
-    start(1);
+    const { dir, broker, start, running, finished, claims } = lab(name);
+    start(2);
     await broker.connected();
+    // It started before the trouble and goes on. Codex's first App Server lives as long as the worker: the others die.
+    await running("a");
+    writeFileSync(join(dir, "broken"), "");
     for (let i = 0; i < 8; i++) broker.assign("B", `t${i}`, "quick");
     expect(await finished("t0")).toContain("fatal: cannot open the login");
     await finished("t2");
@@ -181,6 +183,38 @@ for (const name of ["claude"] as const) describe(`${name} lanes`, () => {
     expect(String(blocked.message)).toContain("3 tickets in a row failed");
     expect(String(blocked.message)).toContain("fatal: cannot open the login");
     await Bun.sleep(300);
-    expect(claims()).toEqual(["t0", "t1", "t2"]);
+    expect(claims()).toEqual(["a", "t0", "t1", "t2"]);
   }, 45000);
 });
+
+test("codex: three tickets that take the only App Server with them stop the claims of the next worker process", async () => {
+  const { broker, start, finished, claims } = lab("codex");
+  for (const id of ["t0", "t1", "t2"]) {
+    await broker.until(() => broker.connections.length === 0, 15000, "the last worker's disconnect");
+    const worker = start(1);
+    await broker.connected();
+    broker.assign("B", id, "die");
+    expect(await finished(id)).toContain("Codex App Server exited (exit code 3)");
+    expect(await worker.exited).toBe(1);
+  }
+  start(1);
+  await broker.connected();
+  broker.assign("B", "t3", "quick");
+  await broker.until(() => broker.usage.some(post => post.body.blocked), 15000, "the blocked report");
+  expect(claims()).toEqual(["t0", "t1", "t2"]);
+}, 45000);
+
+test("codex: the first App Server's death fails its ticket only; the others finish before the worker exits", async () => {
+  const { broker, start, running, finishes, finished, claims } = lab("codex");
+  const worker = start(3);
+  await broker.connected();
+  broker.assign("B", "first", "die-on-interrupt hold");
+  await running("b");
+  broker.stopTicket("first");
+  await finished("first");
+  broker.message("B", "finish", { ticket_id: "b" });
+  await finished("b");
+  expect(await worker.exited).toBe(1);
+  expect(finishes().map(body => [body.id, body.status])).toEqual([["first", "failed"], ["b", "done"]]);
+  expect(claims()).toEqual(["first", "b"]);
+}, 45000);

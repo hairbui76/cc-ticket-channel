@@ -10,8 +10,9 @@
 //
 // With one lane the scheduler takes the tickets strictly in the order they came, without a guard and
 // without asking the broker anything but claim_task.
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
+import { dirname } from "node:path";
 import { overlappingPaths } from "./leases";
 
 export const MAX_PARALLEL = 4;
@@ -97,8 +98,9 @@ export const breakerFile = (path: string): BreakerStore => ({
   load: () => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return undefined; } },
   save: state => {
     try {
-      if (state.failures || state.message !== null) writeFileSync(path, JSON.stringify(state), { mode: 0o600 });
-      else rmSync(path, { force: true });
+      if (!state.failures && state.message === null) return rmSync(path, { force: true });
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(path, JSON.stringify(state), { mode: 0o600 });
     } catch { /* then the next process starts counting anew */ }
   },
 });
