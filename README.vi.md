@@ -18,7 +18,7 @@ flowchart LR
 |---|---|---|
 | **Admin** | Xem mọi ticket, giao và dừng việc, quản lý worker, người dùng và cài đặt | Dashboard, bằng ID và mật khẩu |
 | **Coordinator** | Giao ticket và đọc kết quả; chỉ thấy ticket của mình | Connector của claude.ai bằng ID và mật khẩu, hoặc token cho Claude Code và Codex |
-| **Worker** | Mỗi lần nhận một ticket, chạy AI trong thư mục dự án rồi báo kết quả | Token |
+| **Worker** | Nhận ticket (từng cái một, hoặc [nhiều cái cùng lúc](docs/guide/workers.vi.md#nhiều-ticket-cùng-lúc)), chạy AI trong thư mục dự án rồi báo kết quả | Token |
 
 *Token* là một chuỗi bí mật dài, lưu trong file. Mỗi người và mỗi chương trình nên có một ID riêng.
 

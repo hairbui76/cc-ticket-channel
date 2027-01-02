@@ -45,7 +45,7 @@ Các thiết lập adapter nào cũng nhận:
 | | `--cwd` | Thư mục dự án mà AI làm việc |
 | | `--timeout` | Số giây cho mỗi ticket |
 
-Mỗi ID chỉ chạy một adapter. Mỗi worker xử lý một ticket tại một thời điểm. Nên dùng worktree riêng nếu hai worker sửa cùng repo.
+Mỗi ID chỉ chạy một adapter. Mỗi worker xử lý một ticket tại một thời điểm, trừ khi worker Claude hoặc Codex được đặt để chạy [nhiều ticket](#nhiều-ticket-cùng-lúc). Nên dùng worktree riêng nếu hai worker sửa cùng repo.
 
 ## Worker xử lý ticket thế nào
 
@@ -57,6 +57,27 @@ Ticket mới ở trạng thái `queued`. Broker chỉ đẩy ID và trạng thá
 - **Worker được đọc gì.** Chỉ dẫn của worker ghi: Cấm đọc `~/.codex`, ngoại trừ quyền chỉ đọc nội dung skill và plugin đã cài đặt (`~/.codex/skills/**` và `~/.codex/plugins/cache/**/skills/**`). Vẫn cấm đọc `auth.json`, session, lịch sử, `config.toml`, SQLite, log, mọi đường dẫn khác trong `~/.codex`, cũng như `~/.claude` và `~/.ticket-channel`. Ngoại lệ: auto-memory của chính worker Claude (`projects/*/memory/**` dưới `CLAUDE_CONFIG_DIR`) được đọc và ghi; ticket và chỉ dẫn của coordinator luôn thắng memory, memory không bao giờ chứa bí mật, còn file token, credentials và phần còn lại của thư mục đó vẫn bị cấm. Skill không được mở rộng phạm vi ticket. Nếu skill yêu cầu thảo luận ý tưởng hoặc đặt câu hỏi, chỉ dẫn trong ticket được ưu tiên. Ticket headless không chờ câu trả lời và chỉ dùng `ask_master` khi được phép.
 - **Đăng nhập và quota.** Broker không lưu đăng nhập AI nào và không chuyển tài khoản khi hết quota: mỗi worker dùng lần đăng nhập trên máy của nó.
 - **Máy dùng chung.** Worker đang làm ticket của coordinator này có thể đọc file của coordinator khác (chấp nhận: không có sandbox theo identity).
+
+## Nhiều ticket cùng lúc
+
+Chỉ dành cho worker Claude và Codex. Với mặc định là 1, worker xử lý ticket lần lượt từng cái.
+
+| Biến | Cờ | Mặc định | Ý nghĩa |
+|---|---|---|---|
+| `TICKET_PARALLEL` | `--parallel` | `1` | Số ticket worker chạy cùng lúc, `1..4` |
+| `TICKET_PARALLEL_MIN_FREE_MB` | | `3000` | Bộ nhớ trống (`MemAvailable`, MB) cần có để bắt đầu ticket thứ hai trở đi |
+
+- **Làn.** Mỗi ticket đang chạy có tiến trình, phiên và kết nối `ask_master` riêng: ticket Claude có `claude -p` riêng trong sandbox riêng; ticket Codex thứ hai trở đi có App Server riêng, mở khi cần và đóng khi xong. Dừng, hết giờ hay crash chỉ kết thúc đúng ticket đó. Các phiên dùng chung thư mục làm việc; phần hướng dẫn yêu cầu mỗi phiên dùng git worktree riêng.
+- **Ticket nào chạy tiếp.** Ticket cũ nhất trong hàng đợi mà được phép chạy. Ticket vẫn nằm chờ khi `paths` của nó trùng với ticket đang chạy hoặc ticket cũ hơn đang chờ của worker này, hoặc khi ticket mà nó tiếp nối chưa xong. Ticket không có `paths` thì không chờ nhau, vì vậy hãy ghi `paths` cho các ticket sửa cùng file.
+- **Điều kiện an toàn.** Ticket đầu tiên luôn được chạy. Ticket tiếp theo phải chờ khi thiếu bộ nhớ trống, khi tải 1 phút từ 1,5 x số CPU trở lên, hoặc khi một cửa sổ quota của tài khoản (không tính Fable) từ 85% trở lên. Hai lần bắt đầu cách nhau khoảng 10 giây. Ticket đang chờ được xét lại khi có ticket kết thúc, khi có ticket mới và mỗi 30 giây.
+- **Chat.** Tin nhắn có ID ticket sẽ đến ticket đó. Không có ID thì đến ticket duy nhất đang chạy; nếu nhiều ticket đang chạy, không phiên nào nhận tin và worker trả lời bằng danh sách ID.
+- **App Server đầu tiên của Codex** sống cùng worker. Khi nó chết, ticket của nó thất bại, các ticket khác chạy nốt, rồi worker thoát với mã 1.
+
+## Khi phiên chết ngay lúc khởi động
+
+Khi 3 ticket liên tiếp thất bại vì tiến trình AI kết thúc trong 15 giây mà không có output nào, worker Claude hoặc Codex ngừng nhận ticket và báo bị chặn (dạng giới hạn tốc độ, kèm lý do và dòng lỗi cuối). Sau đó nó thử một ticket mỗi 5 phút; phiên đầu tiên có output sẽ gỡ trạng thái chặn. Các ticket khác vẫn nằm trong hàng đợi. Nội dung báo lỗi của ticket có kèm dòng cuối mà tiến trình ghi ra stderr.
+
+Worker Codex lưu số đếm này trong `<thread-file>.starts`, vì App Server đầu tiên chết thì worker cũng thoát. Muốn thử lại ngay, hãy xóa file đó rồi khởi động lại worker; với Claude chỉ cần khởi động lại.
 
 ## Worker Claude
 

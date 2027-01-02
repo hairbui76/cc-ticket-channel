@@ -1,10 +1,11 @@
 // Claude worker: runs each ticket in a fresh headless Claude Code session (ts/claude-headless.ts)
-// and holds the broker pin like the Codex worker. Goal 7 contract:
+// and holds the broker pin like the Codex worker. Up to TICKET_PARALLEL tickets run at once
+// (ts/lanes.ts picks them), each in a session, sandbox and ask bridge of its own. Goal 7 contract:
 // 1. a new session per ticket; operator chat during a ticket goes to that session (stream-json
 //    input); chat while idle starts a fresh chat-only session, kept for follow-ups until it has
 //    been idle for --chat-idle seconds (default 1800) or a ticket starts;
-// 2. SIGTERM/SIGINT: stop claiming, cancel the running session (grace, then SIGKILL of its tree),
-//    report the ticket failed "worker stopped", POST /v1/session/release (best effort, 5 s),
+// 2. SIGTERM/SIGINT: stop claiming, cancel the running sessions (grace, then SIGKILL of its tree),
+//    report their tickets failed "worker stopped", POST /v1/session/release (best effort, 5 s),
 //    exit 0. A reset (close 4000) exits 3 and a pinned-out 409 exits 4, as for Codex;
 // 3. every session runs in its own process group. On Linux cleanup also reaches escaped descendants;
 // 4/5. model config: applies "next_turn" (each new session starts with the desired model and

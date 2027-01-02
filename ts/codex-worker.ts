@@ -1,3 +1,7 @@
+// Codex worker. Up to TICKET_PARALLEL tickets run at once (ts/lanes.ts picks them). Lane 0 is the App Server that
+// lives as long as the worker: it also serves chat and usage, and its death ends the worker once the other lanes
+// are done. Every further lane is an App Server, AskHub and process tree of its own, opened for one ticket and
+// closed after it, because one App Server has one active thread and its cleanup kills everything below it.
 // Goal 12 (per-ticket model tiers): the worker declares the "ticket-model" capability; a claim answer's run
 // {model, effort, tier, source} gives that ticket's turn its model and effort (ticketRunSelection: sol-latest is
 // the newest gpt-N-sol in the App Server's model list; xhigh or max only when the ticket asks for it). Chat turns and the worker's default

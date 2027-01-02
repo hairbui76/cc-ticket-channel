@@ -45,7 +45,7 @@ Settings every adapter takes:
 | | `--cwd` | The project folder the agent works in |
 | | `--timeout` | Seconds per ticket |
 
-Use one adapter per ID. Each worker handles one ticket at a time. Use separate worktrees when two workers edit the same repository.
+Use one adapter per ID. Each worker handles one ticket at a time, unless a Claude or Codex worker is told to run [several](#several-tickets-at-once). Use separate worktrees when two workers edit the same repository.
 
 ## How a worker handles tickets
 
@@ -57,6 +57,27 @@ A new ticket is `queued`. The broker pushes only its ID and status; the worker c
 - **What a worker may read.** Its instructions say: Never read `~/.codex`, EXCEPT read-only access to installed skill and plugin content (`~/.codex/skills/**` and `~/.codex/plugins/cache/**/skills/**`). `auth.json`, sessions, history, `config.toml`, sqlite/logs and every other `~/.codex` path stay forbidden, as do `~/.claude` and `~/.ticket-channel`. Exception: a Claude worker's own auto-memory (`projects/*/memory/**` under its `CLAUDE_CONFIG_DIR`) is readable and writable; the ticket and the coordinator's guidance always win over memory, memory never holds secrets, and token files, credentials and the rest of that directory stay forbidden. Skills never widen a ticket: a skill that asks for brainstorming or questions is overridden by the ticket; headless tickets do not wait for an answer; use `ask_master` only as allowed.
 - **Logins and quotas.** The broker stores no AI login and does not switch accounts when a quota runs out: each worker uses the login on its own machine.
 - **Shared machines.** A worker running one coordinator's ticket can read files from another's (accepted: there is no per-identity sandbox).
+
+## Several tickets at once
+
+Claude and Codex workers only. With the default of 1, a worker handles its tickets one after the other.
+
+| Variable | Flag | Default | Meaning |
+|---|---|---|---|
+| `TICKET_PARALLEL` | `--parallel` | `1` | How many of its tickets the worker runs at once, `1..4` |
+| `TICKET_PARALLEL_MIN_FREE_MB` | | `3000` | Free memory (`MemAvailable`, MB) needed to start a second or further ticket |
+
+- **Lanes.** Each running ticket has its own process, session and `ask_master` connection: a Claude ticket its own `claude -p` in its own sandbox, a second or further Codex ticket its own App Server, started for it and closed after it. Stop, timeout or a crash ends only that ticket. The sessions share the working directory; their instructions tell them to use a git worktree of their own.
+- **Which ticket is next.** The oldest queued one that may run. A ticket stays queued while its `paths` overlap those of a running or an older queued ticket of this worker, or while the ticket it continues is not finished. Tickets without `paths` never wait for each other, so give `paths` to tickets that edit the same files.
+- **Guard.** The first ticket always starts. A further one waits while free memory is too low, the 1-minute load is 1.5 x the CPUs or more, or a quota window of the account (Fable aside) is at 85% or more. Starts are about 10 seconds apart. Waiting tickets are looked at again when a ticket ends or arrives and every 30 seconds.
+- **Chat.** A message with a ticket ID goes to that ticket. Without one it goes to the only running ticket; while several run, no session gets it and the worker answers with their IDs.
+- **Codex's first App Server** lives as long as the worker. When it dies, its ticket fails, the other running tickets finish, and then the worker exits with code 1.
+
+## When sessions die at start
+
+When 3 tickets in a row fail because the agent's process ended within 15 seconds without any output, a Claude or Codex worker stops claiming and reports itself blocked (as a rate limit, with the reason and the last error line). It then tries one ticket every 5 minutes; the first output of a session clears the block. The other tickets stay queued. A failed ticket's text includes the last line the process wrote to stderr.
+
+A Codex worker keeps this count in `<thread-file>.starts`, because a dead first App Server ends the worker too. Delete that file and restart the worker to try at once; for Claude a restart is enough.
 
 ## Claude worker
 

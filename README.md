@@ -18,7 +18,7 @@ flowchart LR
 |---|---|---|
 | **Admin** | Sees every ticket, assigns and stops work, manages workers, people and settings | Dashboard, with ID and password |
 | **Coordinator** | Assigns tickets and reads their results; sees only its own tickets | claude.ai connector with ID and password, or a token for Claude Code and Codex |
-| **Worker** | Takes one ticket at a time, runs an AI agent in a project folder, reports the result | A token |
+| **Worker** | Takes tickets (one at a time, or [several at once](docs/guide/workers.md#several-tickets-at-once)), runs an AI agent in a project folder, reports the result | A token |
 
 A *token* is a long secret stored in a file. Give each person and each program its own ID.
 
