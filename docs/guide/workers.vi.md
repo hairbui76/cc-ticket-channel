@@ -75,7 +75,7 @@ Chỉ dành cho worker Claude và Codex. Với mặc định là 1, worker xử 
 
 ## Khi phiên chết ngay lúc khởi động
 
-Khi 3 ticket liên tiếp thất bại vì tiến trình AI kết thúc trong 15 giây mà không có output nào, worker Claude hoặc Codex ngừng nhận ticket và báo bị chặn (dạng giới hạn tốc độ, kèm lý do và dòng lỗi cuối). Sau đó nó thử một ticket mỗi 5 phút; phiên đầu tiên có output sẽ gỡ trạng thái chặn. Các ticket khác vẫn nằm trong hàng đợi. Nội dung báo lỗi của ticket có kèm dòng cuối mà tiến trình ghi ra stderr.
+Khi 3 ticket liên tiếp thất bại vì tiến trình AI kết thúc trong 15 giây mà không có output nào, worker Claude hoặc Codex ngừng nhận ticket và báo bị chặn (dạng giới hạn tốc độ, kèm lý do và dòng lỗi cuối). Sau đó nó thử một ticket mỗi 5 phút, các ticket khác vẫn nằm trong hàng đợi. Nếu sau 5 phút hàng đợi trống, worker lại hiện là sẵn sàng và ticket bạn giao tiếp theo chính là lần thử. Output đầu tiên của một phiên sẽ gỡ trạng thái chặn. Lượt Codex thất bại khi App Server vẫn chạy (ví dụ đăng nhập hết hạn) không được tính. Nội dung báo lỗi của ticket có kèm dòng cuối mà tiến trình ghi ra stderr.
 
 Worker Codex lưu số đếm này trong `<thread-file>.starts`, vì App Server đầu tiên chết thì worker cũng thoát. Muốn thử lại ngay, hãy xóa file đó rồi khởi động lại worker; với Claude chỉ cần khởi động lại.
 

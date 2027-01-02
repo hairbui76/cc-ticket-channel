@@ -75,7 +75,7 @@ Claude and Codex workers only. With the default of 1, a worker handles its ticke
 
 ## When sessions die at start
 
-When 3 tickets in a row fail because the agent's process ended within 15 seconds without any output, a Claude or Codex worker stops claiming and reports itself blocked (as a rate limit, with the reason and the last error line). It then tries one ticket every 5 minutes; the first output of a session clears the block. The other tickets stay queued. A failed ticket's text includes the last line the process wrote to stderr.
+When 3 tickets in a row fail because the agent's process ended within 15 seconds without any output, a Claude or Codex worker stops claiming and reports itself blocked (as a rate limit, with the reason and the last error line). It then tries one ticket every 5 minutes, and the other tickets stay queued. If none is queued after 5 minutes, the worker shows as available again and the next ticket you assign is the try. The first output of a session clears the block. A Codex turn that fails while its App Server lives (for example an expired login) does not count. A failed ticket's text includes the last line the process wrote to stderr.
 
 A Codex worker keeps this count in `<thread-file>.starts`, because a dead first App Server ends the worker too. Delete that file and restart the worker to try at once; for Claude a restart is enough.
 

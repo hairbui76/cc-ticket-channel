@@ -108,15 +108,19 @@ export const breakerFile = (path: string): BreakerStore => ({
 /**
  * Three tickets in a row whose agent process ended within 15 s without any output open the breaker: the
  * worker reports itself blocked and tries one ticket every 5 minutes. The first output of any ticket closes it.
+ * The broker assigns nothing to a blocked worker. So when a try is due and no ticket is queued for it, the report
+ * is taken back (rest) and the next assignment is the try.
  */
 export class StartBreaker {
   private failures = 0;
   private nextTry = 0;
   private blocked: string | null = null;
+  /** The worker is reported as blocked: open, and not resting. */
+  private reported = false;
 
   /**
-   * changed: the blocked message, or null once the worker works again. store: where the state outlives the process;
-   * changed is not called for what it held (see message).
+   * changed: the blocked message, or null to take it back (open tells whether the worker works again or only
+   * rests). store: where the state outlives the process; changed is not called for what it held before announce().
    */
   constructor(private readonly changed: (message: string | null) => void, private readonly now: () => number = Date.now,
               private readonly store?: BreakerStore) {
@@ -126,11 +130,13 @@ export class StartBreaker {
     if (typeof state.message !== "string") return;
     this.blocked = state.message;
     this.nextTry = Math.min(state.nextTry!, now() + RETRY_MS);
+    this.reported = this.nextTry > now();
   }
 
+  /** Reports what the store held. */
+  announce(): void { if (this.reported) this.changed(this.blocked); }
+
   get open(): boolean { return this.blocked !== null; }
-  /** Why the worker does not claim, or null. */
-  get message(): string | null { return this.blocked; }
 
   private save(): void { this.store?.save({ failures: this.failures, nextTry: this.nextTry, message: this.blocked }); }
 
@@ -144,12 +150,20 @@ export class StartBreaker {
     this.save();
   }
 
+  /** A try is due and no ticket is there for it. */
+  rest(): void {
+    if (!this.reported) return;
+    this.reported = false;
+    this.changed(null);
+  }
+
   /** A ticket's agent process produced its first output (told once per ticket: an older ticket that goes on proves nothing). */
   worked(): void {
     if (!this.failures && !this.open) return;
     const opened = this.open;
     this.failures = 0;
     this.blocked = null;
+    this.reported = false;
     this.save();
     if (opened) this.changed(null);
   }
@@ -161,6 +175,10 @@ export class StartBreaker {
       // Counted from the end, so that a slow failing try is not followed by the next one at once.
       this.nextTry = this.now() + RETRY_MS;
       this.save();
+      if (!this.reported) {
+        this.reported = true;
+        this.changed(this.blocked);
+      }
       return;
     }
     if (output || ms >= START_FAILURE_MS) {
@@ -171,6 +189,7 @@ export class StartBreaker {
     this.nextTry = this.now() + RETRY_MS;
     this.blocked = `${START_FAILURES} tickets in a row failed because the agent process died at start. Not claiming tickets; `
       + `trying one every ${RETRY_MS / 60_000} minutes.${detail ? ` Last error: ${detail}` : ""}`;
+    this.reported = true;
     this.save();
     this.changed(this.blocked);
   }
@@ -335,7 +354,9 @@ export class LaneScheduler<Claim> {
         this.options.log(`Could not choose the next ticket: ${error instanceof Error ? error.message : "error"}`);
         wait = RECHECK_MS;
       }
-      if (this.again || wait === undefined || !this.queue.length || this.options.closed()) continue;
+      if (this.again || wait === undefined || this.options.closed()) continue;
+      // Cleared meanwhile: nothing to look at again, unless the breaker's report is to be taken back.
+      if (!this.queue.length && !this.options.breaker.open) continue;
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.wake(), Math.max(wait, 1));
     }
@@ -344,14 +365,21 @@ export class LaneScheduler<Claim> {
   /** Starts at most one ticket. Returns the milliseconds until the next look, or undefined when an event brings it. */
   private async startNext(): Promise<number | undefined> {
     const { options } = this;
-    if (!this.queue.length || options.closed() || this.lanes.size >= options.lanes) return;
     const { breaker } = options;
+    if (options.closed()) return;
+    const blocked = options.lanes > 1 ? options.blocked() : undefined;
+    if (!blocked) this.nextBlockedTry = undefined;
+    if (!this.queue.length) {
+      if (!breaker.open) return;
+      if (breaker.wait() > 0) return breaker.wait();
+      breaker.rest();
+      return;
+    }
+    if (this.lanes.size >= options.lanes) return;
     if (breaker.wait() > 0) return Math.min(breaker.wait(), RECHECK_MS);
     let index = 0;
     if (options.lanes > 1) {
-      const blocked = options.blocked();
-      if (!blocked) this.nextBlockedTry = undefined;
-      else {
+      if (blocked) {
         // Counted from the block's first sight: what blocked the account has only just failed.
         this.nextBlockedTry ??= this.now() + RETRY_MS;
         const wait = this.nextBlockedTry - this.now();

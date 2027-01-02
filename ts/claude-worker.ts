@@ -518,7 +518,7 @@ export class Worker {
     });
     this.desks = Array.from({ length: options.parallel }, () => this.newDesk());
     this.breaker = new StartBreaker(message => {
-      report(message ?? "A ticket's session works again; claiming tickets as usual.");
+      report(message ?? (this.breaker.open ? "Ready to try the next ticket." : "A session works again; claiming tickets as usual."));
       this.usage.startsFailing(message);
       this.reportUsage(true);
       this.scheduler.wake();
@@ -531,8 +531,10 @@ export class Worker {
       guard: () => resourceGuard(options.minFreeMb, this.usage.windows),
       blocked: () => {
         if (this.usage.expire()) this.reportUsage(true);
-        // A billing block ends only with a turn that works (ClaudeUsage).
-        return !this.usage.blocked ? undefined : this.usage.clearsAt === undefined ? "try" : "wait";
+        if (!this.usage.blocked) return;
+        // A billing block ends only with a turn that works (ClaudeUsage), and so does one model's limit without a probe.
+        const noProbe = !options.probe || this.probeError !== undefined;
+        return this.usage.clearsAt === undefined || (this.usage.modelLimit && noProbe) ? "try" : "wait";
       },
     });
   }
@@ -1371,6 +1373,7 @@ export class Worker {
       const original = process.onResult;
       process.onResult = (result, line) => {
         original?.(result, line);
+        if (!result.isError) this.breaker.worked();
         void this.reply(result.text.trim() || (result.isError ? "The chat session reported an error." : "(no answer)"))
           .catch(() => report(`Could not deliver the chat answer to message ${messageId}`));
       };

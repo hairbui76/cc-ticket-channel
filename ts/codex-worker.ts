@@ -488,7 +488,7 @@ class Worker {
     this.linkAsk(primary.ask);
     // In a file: a ticket that takes the primary App Server with it ends this process too.
     this.breaker = new StartBreaker(message => {
-      report(message ?? "A ticket's session works again; claiming tickets as usual.");
+      report(message ?? (this.breaker.open ? "Ready to try the next ticket." : "A session works again; claiming tickets as usual."));
       this.usage?.startsFailing(message);
       this.scheduler.wake();
     }, Date.now, breakerFile(`${options.threadFile}.starts`));
@@ -879,39 +879,47 @@ class Worker {
         (status, text) => status >= 400 && status < 500 ? new RequestError(status, brokerError(text)) : undefined) };
   }
 
-  /** An App Server of its own for one ticket; closeLane ends it. Stopping the ticket aborts the start. */
-  private async openLane(job: Job, number: number): Promise<Lane> {
+  /** Gives the job an App Server of its own; closeLane ends it. Stopping the ticket aborts the start. */
+  private async openLane(job: Job, number: number) {
+    const stop = job.stopRequest.signal;
     const { options } = this;
     const ask = new AskHub(options);
     this.linkAsk(ask);
     let session: CodexSession;
     try {
       session = await CodexSession.start({ ...sessionOptions(options, ask), threadFile: `${options.threadFile}.lane${number}`, reuseThread: false,
-        signal: AbortSignal.any([job.stopRequest.signal, this.signal]), exitNote: LANE_GONE });
+        signal: AbortSignal.any([stop, this.signal]), exitNote: LANE_GONE });
     } catch (error) {
       await ask.close();
       throw error;
     }
     session.onTokens = event => this.tokens.enqueue(event);
     session.onRateLimits = params => this.usage?.updated(params);
+    // From here on a stop of the worker finds this App Server, and a replayed answer its desk.
+    job.lane = { ask, session };
+    this.pastDesks.push(ask.desk);
+    if (this.pastDesks.length > 20) this.pastDesks.shift();
     // The subagent roles come from the catalog. Without it the session runs, as the first one does.
-    try { await session.readModelCatalog(this.modelCatalog); } catch { /* the worker logs its own discovery */ }
-    return { ask, session };
+    const catalog = session.readModelCatalog(this.modelCatalog).catch(() => { /* the worker logs its own discovery */ });
+    if (stop.aborted) return;
+    const stopped = new AbortController();
+    await Promise.race([catalog, new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true, signal: stopped.signal }))]);
+    stopped.abort();
   }
 
   private async closeLane({ ask, session }: Lane) {
-    this.pastDesks.push(ask.desk);
-    if (this.pastDesks.length > 20) this.pastDesks.shift();
     await session.close();
     await ask.close();
   }
 
-  /** Tells the breaker how a ticket's turn ended. An exhausted account is the usage reporter's to block. */
-  private agentEnded(job: Job, failure?: { message: string; codexErrorInfo?: unknown }) {
+  /**
+   * Tells the breaker how a ticket ended. death: why its App Server died or did not start. A turn that failed
+   * on a living App Server (a model it does not have, an overloaded service, a quota) is no such death.
+   */
+  private agentEnded(job: Job, death?: string) {
     if (job.stop) return;
-    if (!failure) this.sawOutput(job);
-    else if (classifyFailure(failure.message, failure.codexErrorInfo)) return;
-    this.breaker.ended({ ms: performance.now() - job.startedAt, output: job.output, detail: failure && cleanMessage(failure.message) });
+    if (death === undefined) this.sawOutput(job);
+    this.breaker.ended({ ms: performance.now() - job.startedAt, output: job.output, detail: death && cleanMessage(death) });
   }
 
   private sawOutput(job: Job) {
@@ -938,7 +946,7 @@ class Worker {
       let outcome: Outcome | undefined;
       let turnAt: number | undefined;
       try {
-        if (own) job.lane = await this.openLane(job, number);
+        if (own) await this.openLane(job, number);
         const { ask, session } = job.lane!;
         if (!continuation && !job.stop) ask.begin(id, timeout, Date.now());
         if (!own) {
@@ -968,14 +976,14 @@ class Worker {
             session.onOutput = () => this.sawOutput(job);
             try { outcome = await this.runTicket(job, job.lane!, prompt, params, continuation); }
             finally { session.onOutput = undefined; }
-            if (outcome && !outcome.timedOut) this.agentEnded(job, outcome.failure);
+            if (outcome && !outcome.timedOut) this.agentEnded(job);
           }
         }
       } catch (error) {
         if (this.stopping || this.ended) return;
         if (job.lane || !job.stop) {
           const message = error instanceof Error ? error.message : "request failed";
-          this.agentEnded(job, { message });
+          this.agentEnded(job, error instanceof AppServerExited || !job.lane ? message : undefined);
           if (error instanceof AppServerExited) {
             const fileResult = await files?.finish();
             if (this.stopping || this.ended) return;
@@ -1102,6 +1110,7 @@ class Worker {
       if (turn && !this.stopping && !this.ended) {
         const outcome = await session.finishTurn(this.options.timeout);
         this.usageOutcome(outcome, startedAt);
+        if (outcome.completed) this.breaker.worked();
         if (!this.stopping && !this.ended) await this.reply(outcome.result);
       }
     } catch (error) {
@@ -1529,7 +1538,7 @@ try {
       worker.usage = usage;
       worker.onFirstConnect = () => {
         usage.start();
-        if (worker.breaker.message) usage.startsFailing(worker.breaker.message);
+        worker.breaker.announce();
       };
       worker.onUsageRefresh = () => usage.refresh();
       abort.signal.addEventListener("abort", () => usage.stop(), { once: true });

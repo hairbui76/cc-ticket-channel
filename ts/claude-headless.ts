@@ -362,6 +362,8 @@ export class ClaudeUsage {
   /** The worker stopped claiming because its sessions die at start (StartBreaker); only the breaker ends it. */
   startBlock: Blocked | null = null;
   clearsAt: number | undefined;
+  /** The quota block names no window of the whole account: it may be one model's limit (Fable's), which a probe tells. */
+  modelLimit = false;
   private blockedAt = 0;
   private rejectedUntil: number | undefined;
   private observedAt: Date;
@@ -386,6 +388,7 @@ export class ClaudeUsage {
       this.rejectedUntil = resets ?? this.now() + this.quotaTtlMs;
       this.block("quota", `Claude usage limit reached (${typeof info.rateLimitType === "string" ? info.rateLimitType : "limit"})`,
         this.rejectedUntil);
+      this.modelLimit = typeof info.rateLimitType === "string" && info.rateLimitType !== "five_hour" && info.rateLimitType !== "seven_day";
     } else if (info.status === "allowed" || info.status === "allowed_warning") {
       this.rejectedUntil = undefined;
       if (this.blocked && this.blocked.reason !== "billing") this.clear();
@@ -448,6 +451,7 @@ export class ClaudeUsage {
   private clear() {
     this.blocked = null;
     this.clearsAt = undefined;
+    this.modelLimit = false;
     this.observedAt = new Date(this.now());
   }
 

@@ -1,5 +1,7 @@
 // The lane scheduler, its guard and the start breaker (ts/lanes.ts) with a fake clock.
 import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { PassThrough } from "node:stream";
+import { ErrorTail } from "./error-tail";
 import { LaneScheduler, type Readings, StartBreaker, type TicketInfo, readTickets, resourceGuard, ticketConflict } from "./lanes";
 
 beforeEach(() => { jest.useFakeTimers(); });
@@ -177,6 +179,58 @@ test("the breaker: three silent deaths stop the claims, one ticket every 5 minut
   await end("t7");
   expect(ids()).toEqual(["t8"]);
   expect(blocked.length).toBe(2);
+});
+
+test("the breaker with nothing queued: the worker is available again after 5 minutes, and the next ticket is the try", async () => {
+  const { add, end, ids, breaker, blocked } = lab(2);
+  const die = async () => { const id = ids()[0]!; breaker.ended({ ms: 1000, output: false }); await end(id); };
+  for (const id of ["a", "b", "c"]) { await add(id); await die(); }
+  expect(blocked.length).toBe(1);
+  await pass(299);
+  expect(blocked.length).toBe(1);
+  await pass(1);
+  expect(blocked.slice(1)).toEqual([null]);
+  expect(breaker.open).toBe(true);
+  await pass(600);
+  expect(blocked.length).toBe(2);
+  // Two come: one is the try, the other waits.
+  await add("d", "e");
+  expect(ids()).toEqual(["d"]);
+  await die();
+  expect(blocked.length).toBe(3);
+  expect(blocked[2]).toBe(blocked[0]!);
+  await pass(299);
+  expect(ids()).toEqual([]);
+  await pass(1);
+  expect(ids()).toEqual(["e"]);
+  breaker.worked();
+  expect(blocked.slice(3)).toEqual([null]);
+  expect(breaker.open).toBe(false);
+});
+
+test("the breaker's stored state: a block still running is announced, one whose try is due is not", () => {
+  for (const [nextTry, told] of [[Date.now() + 60_000, ["dead"]], [Date.now() - 1, []]] as const) {
+    const messages: (string | null)[] = [];
+    const breaker = new StartBreaker(message => messages.push(message), Date.now,
+      { load: () => ({ failures: 2, nextTry, message: "dead" }), save: () => {} });
+    breaker.announce();
+    expect(messages).toEqual([...told]);
+    expect(breaker.open).toBe(true);
+    breaker.ended({ ms: 10, output: false });
+    expect(messages).toEqual(["dead"]);
+  }
+});
+
+test("the last stderr line: a long line is cut at its end, so a secret keeps the start cleanMessage knows it by", () => {
+  const stream = new PassThrough();
+  const tail = new ErrorTail(stream);
+  const secret = "sk-ant-" + "Zq9".repeat(20);
+  stream.emit("data", `first\n${"x".repeat(20)} ${secret}${" y".repeat(2033)}\n`);
+  stream.emit("data", "  \n");
+  // The last 4096 characters would begin inside the secret.
+  const line = tail.line({});
+  expect(line).toContain("xxxx");
+  expect(line).not.toContain("Zq9");
 });
 
 test("resourceGuard: memory, load, and quota windows but Fable's and those already reset", () => {
