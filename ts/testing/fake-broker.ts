@@ -146,6 +146,8 @@ export class FakeBroker {
         if (ticket) ticket.status = String(body.status);
         return { id, status: body.status };
       case "list_tasks": {
+        // Without a ticket it is any tool call, as for the channel tests.
+        if (!this.tickets.size) return { ok: true };
         const offset = Number(body.offset ?? 0);
         return { tasks: [...this.tickets].reverse().slice(offset, offset + Number(body.limit ?? 50)).map(([id, { status, paths, continue_of }]) =>
           ({ id, status, paths: paths ?? [], continue_of: continue_of ?? null })) };
