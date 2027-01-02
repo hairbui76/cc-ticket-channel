@@ -289,7 +289,7 @@ describe("storage and statistics", () => {
     const [row] = await sql`SELECT * FROM token_events`;
     expect({ ...row, id: 0, received_at: 0, at: (row.at as Date).toISOString() }).toEqual({ id: 0, actor: "B", key: "thread-1:turn-1",
       at: "2026-12-04T11:59:00.000Z", model: "gpt-5.5", input: "100", cached_input: "900", cache_creation: "10", cache_creation_1h: "4",
-      output: "50", reasoning: "20", total: "1060", source_total: "1050", cost_usd: 0.5, ticket_id: null, account: "b@example.com",
+      output: "50", reasoning: "20", total: "1060", source_total: "1050", cost_usd: 0.5, ticket_id: null, chat_id: null, account: "b@example.com",
       billing: "api_key", cost_source: "client", received_at: 0 });
   });
 
