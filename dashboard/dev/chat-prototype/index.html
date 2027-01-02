@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Chat · Ticket broker (prototype)</title>
+  <!-- Prototype only: fake data, no requests, no build. It opens straight from disk, so scripts are classic ones. -->
+  <link rel="icon" href="../../favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../../app.css">
+  <link rel="stylesheet" href="chat.css">
+  <script src="../../theme.js"></script>
+  <script src="data.js" defer></script>
+  <script src="markdown.js" defer></script>
+  <script src="chat.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#composer-text">Skip to the message box</a>
+  <div id="shell" class="shell">
+    <header class="wc-top">
+      <span class="wc-brand"><img src="../../favicon.svg" width="24" height="24" alt=""><span class="brand-name">Ticket broker</span></span>
+      <nav class="tabs wc-tabs" aria-label="Sections">
+        <a href="#" data-dead>Overview</a>
+        <a href="#" data-dead>Tickets</a>
+        <a href="#" data-dead>Workers</a>
+        <a href="#" data-dead>Leases</a>
+        <a href="#new" aria-current="page">Chat</a>
+        <a href="#" data-dead title="The old Chat tab, renamed">Messages</a>
+        <a href="#" data-dead>History</a>
+        <a href="#" data-dead>Usage</a>
+        <a href="#" data-dead>Settings</a>
+        <a href="#" data-dead>Identities</a>
+      </nav>
+      <div class="wc-theme">
+        <button id="theme" class="button ghost wc-icon" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="theme-menu"></button>
+        <div id="theme-menu" class="radio-menu" role="menu" aria-label="Theme" hidden></div>
+      </div>
+    </header>
+
+    <header class="wc-bar">
+      <button id="bar-lead" class="button ghost wc-icon" type="button"></button>
+      <span id="bar-title" class="wc-bar-title"></span>
+      <div id="bar-actions" class="wc-bar-actions"></div>
+    </header>
+
+    <div id="scrim" class="wc-scrim" hidden></div>
+    <aside id="side" class="wc-side" aria-label="Chats and projects"></aside>
+    <main id="main" class="wc-main" tabindex="-1"></main>
+    <aside id="pane" class="wc-pane" aria-label="Project overview" hidden></aside>
+  </div>
+
+  <div id="picker" class="wc-picker" role="dialog" aria-label="Choose who answers" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
+</body>
+</html>
