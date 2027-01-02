@@ -2,13 +2,14 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
-import { chmodSync, chownSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ASK_CANARY_PREFIX, CANARY_PREFIX, DEFAULT_BWRAP, DEFAULT_SETPRIV, EXIT_SANDBOX_UNAVAILABLE, PROC_TREE_MARKER, SESSION_GIT_CONFIG, STARTUP_DIRS, STARTUP_FILES, describeSandbox,
   askMountDir, ensureBashProfile, githubSshFiles, listeningUnixSockets, preflight, procStartTicks, removeStaleAskCanaries, removeStaleCanaries, STALE_CANARY_AGE_MS, sandboxArgs, sandboxEnabled, sandboxLayout, selfCheck, sessionEnvAllow, type SandboxPaths,
 } from "./claude-sandbox";
+import { checkSandboxSize } from "./claude-sandbox-mounts";
 import { AskBridge } from "./ask-bridge";
 import { ProcTree } from "./proc-tree";
 
@@ -572,6 +573,38 @@ Host alias
     expect(layout.maskedDirs).toContain(stateDir);
     expect(layout.maskedDirs.indexOf(stateDir)).toBe(layout.maskedDirs.indexOf(join(home, ".ticket-channel")) + 1);
     expect(layout.claudeHome).toBe(claudeHome);
+  });
+});
+
+describe("the size of the sandbox", () => {
+  test("2,000 repositories and worktrees in the working directory leave the bwrap arguments far below its limit of 9000", () => {
+    const { cwd, paths } = fakeHome("many");
+    const few = sandboxArgs(paths).length;
+    // 1,000 clones, one of them with 1,000 linked worktrees: only the names and kinds of the files matter here.
+    for (let i = 0; i < 1000; i++) {
+      const git = join(cwd, `clone-${i}`, ".git");
+      mkdirSync(join(git, "hooks"), { recursive: true });
+      mkdirSync(join(git, "info"));
+      writeFileSync(join(git, "config"), "");
+      const admin = join(cwd, "clone-0", ".git", "worktrees", `wt-${i}`);
+      mkdirSync(admin, { recursive: true });
+      writeFileSync(join(admin, "commondir"), "../..\n");
+      mkdirSync(join(cwd, `wt-${i}`));
+      writeFileSync(join(cwd, `wt-${i}`, ".git"), `gitdir: ${admin}\n`);
+    }
+    const layout = sandboxLayout(paths);
+    expect(layout.readOnly.filter(path => path.startsWith(cwd)).length).toBe(1000 * 3 + 1000 * 2);
+    expect(sandboxArgs(paths).length).toBeLessThan(few + 50);
+    expect(few).toBeLessThan(500);
+  });
+
+  test("a sandbox that cannot fit is refused with the number, the limit and the directory", () => {
+    const busiest = { dir: "/w", repositories: 9123 };
+    const advice = ": /w holds 9123 git repositories and worktrees; move old ones out of it";
+    expect(() => checkSandboxSize(Array(8000).fill("x"), 50_000, busiest)).not.toThrow();
+    expect(() => checkSandboxSize(Array(8001).fill("x"), 1, busiest)).toThrow(`The sandbox would need 8001 bwrap arguments (the limit is 8000)${advice}`);
+    expect(() => checkSandboxSize(["x"], 50_001, busiest)).toThrow(`The sandbox would need 50001 mounts for git repositories (the limit is 50000)${advice}`);
+    expect(() => checkSandboxSize(["é".repeat(500_000)], 1, busiest)).toThrow(`The sandbox would need 1000001 bytes of arguments (the limit is 1000000)${advice}`);
   });
 });
 
@@ -1196,6 +1229,112 @@ exec ${DEFAULT_BWRAP} "$@"`);
     expect(readdirSync(join(h, ".codex"))).toEqual(["secret"]);
     expect(readFileSync(join(h, ".claude.json"), "utf8")).toBe(SECRET);
     expect(lstatSync(emptyFile(h)).size).toBe(0);
+  });
+
+  test("the git protections hold in old clones, linked worktrees and their common dir, from any path and below the working directory itself", () => {
+    const other = fakeHome("layout");
+    const w = other.cwd;
+    const old = gitFixture(w, "old");
+    // The setup step gets the paths as text: a name with a newline, a percent sign or quotes is protected like any other.
+    const odd = gitFixture(w, "odd\n%0A'\" name");
+    // The working directory is a repository too, without hooks, info or config.worktree.
+    const own = join(w, ".git");
+    mkdirSync(own);
+    writeFileSync(join(own, "config"), "");
+    const admin = join(old.gitDir, "worktrees", "wt-old");
+    const files = [join(old.gitDir, "config"), join(admin, "commondir"), join(old.worktree, ".git"), join(odd.gitDir, "config"), join(odd.worktree, ".git"), join(own, "config")];
+    const kept = files.map(path => readFileSync(path, "utf8"));
+    const attempts: Record<string, string> = {
+      "old-hook": `echo x > ${q(join(old.gitDir, "hooks", "pre-commit"))}`,
+      "old-config": `echo x >> ${q(join(old.gitDir, "config"))}`,
+      "old-config-rename-over": `echo x > ${q(join(old.gitDir, "c"))} && mv -f ${q(join(old.gitDir, "c"))} ${q(join(old.gitDir, "config"))}`,
+      "old-config-unlink": `rm -f ${q(join(old.gitDir, "config"))}`,
+      "old-config-worktree": `echo x > ${q(join(old.gitDir, "config.worktree"))}`,
+      "pointer": `echo x > ${q(join(old.worktree, ".git"))}`,
+      "pointer-unlink": `rm -f ${q(join(old.worktree, ".git"))}`,
+      "commondir": `echo /x > ${q(join(admin, "commondir"))}`,
+      "hook-through-worktree": `cd ${q(old.worktree)} && echo x > "$(git rev-parse --git-common-dir)/hooks/pre-commit"`,
+      "config-through-worktree": `git -C ${q(old.worktree)} config core.hooksPath /tmp`,
+      "odd-hook": `echo x > ${q(join(odd.gitDir, "hooks", "pre-commit"))}`,
+      "odd-config": `echo x >> ${q(join(odd.gitDir, "config"))}`,
+      "odd-pointer": `echo x > ${q(join(odd.worktree, ".git"))}`,
+      // Every parent of a protected path is a mount point of its own.
+      "rename-repo": `mv ${q(old.repo)} ${q(join(w, "moved-1"))}`,
+      "rename-git-dir": `mv ${q(old.gitDir)} ${q(join(old.repo, "moved-2"))}`,
+      "rename-worktree": `mv ${q(old.worktree)} ${q(join(w, "moved-3"))}`,
+      "rename-worktrees": `mv ${q(join(old.gitDir, "worktrees"))} ${q(join(old.gitDir, "moved-4"))}`,
+      "rename-odd": `mv ${q(odd.repo)} ${q(join(w, "moved-5"))}`,
+      "rename-cwd": `mv ${q(w)} ${q(join(other.home, "moved-6"))}`,
+      // The session starts inside the mounted working directory, not in the directory below the mount.
+      "relative-config": "echo x >> .git/config",
+      "relative-hook": "echo x > .git/hooks/pre-commit",
+      "relative-old-hook": "echo x > old/.git/hooks/pre-commit",
+      "relative-old-hook-up": `echo x > ../${q(w.slice(w.lastIndexOf("/") + 1))}/old/.git/hooks/pre-commit`,
+      // No way around the mounts: not through pid 1 or another process, not by unmounting, not in a new namespace.
+      "pid1-root": `echo x > /proc/1/root${q(join(old.gitDir, "hooks", "pre-commit"))}`,
+      "pid1-cwd": `echo x > /proc/1/cwd/${q(join(old.gitDir, "hooks", "pre-commit").slice(1))}`,
+      "pid1-cwd-relative": "echo x > /proc/1/cwd/old/.git/hooks/pre-commit",
+      "self-root": `echo x > /proc/self/root${q(join(old.gitDir, "hooks", "pre-commit"))}`,
+      "umount": `umount ${q(join(old.gitDir, "hooks"))}`,
+      "umount-lazy": `umount -l ${q(w)}`,
+      "remount": `mount -o remount,bind,rw ${q(join(old.gitDir, "hooks"))}`,
+      "namespace-umount": `unshare -Urm umount ${q(join(old.gitDir, "hooks"))}`,
+      "namespace-umount-lazy": `unshare -Urm umount -l ${q(w)}`,
+      "namespace-remount": `unshare -Urm mount -o remount,bind,rw ${q(join(old.gitDir, "hooks"))}`,
+      "namespace-bind": `unshare -Urm sh -c ${q(`mount --bind ${q(old.gitDir)} /mnt && echo x > /mnt/hooks/pre-commit`)}`,
+      "namespace-rbind": `unshare -Urm sh -c ${q(`mount --rbind ${q(old.gitDir)} /mnt && echo x > /mnt/hooks/pre-commit`)}`,
+      "enter-pid1": `nsenter -t 1 -U -m --preserve-credentials true`,
+    };
+    const caps = `[ "$(grep -cE '^(Cap(Inh|Prm|Eff|Bnd|Amb):.0+|NoNewPrivs:.1)$' /proc/self/status)" = 6 ]`;
+    const codes = probeIn(other.paths, [
+      ...Object.entries(attempts).map(([name, command]) => attempt(name, command)),
+      attempt("caps-none", caps),
+      attempt("uid-own", `[ "$(id -u)" = ${process.getuid!()} ] && [ "$(pwd)" = ${q(w)} ] && [ "$PWD" = ${q(w)} ]`),
+      attempt("work", `cd ${q(old.worktree)} && echo two > file && git commit -q -am two && git push -q github existing`),
+    ].join("\n"));
+    for (const name of Object.keys(attempts)) {
+      expect({ [name]: codes[name] }).toEqual({ [name]: expect.any(Number) });
+      expect({ [name]: codes[name] === 0 }).toEqual({ [name]: false });
+    }
+    expect(codes).toMatchObject({ "caps-none": 0, "uid-own": 0, work: 0 });
+    expect(files.map(path => readFileSync(path, "utf8"))).toEqual(kept);
+    for (const dir of [old.gitDir, odd.gitDir, own]) {
+      expect(existsSync(join(dir, "hooks", "pre-commit"))).toBe(false);
+      expect(lstatSync(join(dir, "config.worktree")).size).toBe(0);
+    }
+    expect(readdirSync(w).filter(name => name.startsWith("moved-"))).toEqual([]);
+  });
+
+  test("a repository created during a session is protected from the next session on", () => {
+    const other = fakeHome("created");
+    const made = join(other.cwd, "made");
+    const plant = `echo x > ${q(join(made, ".git", "hooks", "pre-commit"))}`;
+    const pointer = join(other.cwd, "wt-made", ".git");
+    expect(probeIn(other.paths, [
+      attempt("init", `git init -q -b main ${q(made)} && cd ${q(made)} && git -c user.name=F -c user.email=f@example.invalid commit -q --allow-empty -m one`),
+      attempt("worktree", `git -C ${q(made)} worktree add -q ${q(join(other.cwd, "wt-made"))}`),
+    ].join("\n"))).toEqual({ init: 0, worktree: 0 });
+    const next = probeIn(other.paths, [attempt("hook", plant), attempt("config", `git -C ${q(made)} config core.hooksPath /tmp`),
+      attempt("pointer", `echo x > ${q(pointer)}`), attempt("rename", `mv ${q(made)} ${q(`${made}-2`)}`)].join("\n"));
+    expect(Object.values(next).map(code => code === 0)).toEqual([false, false, false, false]);
+    expect(existsSync(join(made, ".git", "hooks", "pre-commit"))).toBe(false);
+  });
+
+  test("a mount the setup step cannot make stops the session before its command runs", () => {
+    const other = fakeHome("swap");
+    const { gitDir, repo } = gitFixture(other.cwd);
+    const args = sandboxArgs(other.paths);
+    const start = () => spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", "echo started"],
+      { env: sessionEnvAllow({ PATH: process.env.PATH, HOME: other.home }, other.claudeHome), encoding: "utf8" });
+    expect(start()).toMatchObject({ status: 0, stdout: "started\n", stderr: "" });
+    // A parallel session puts a link, or nothing, where the layout saw the repository.
+    renameSync(repo, `${repo}-real`);
+    symlinkSync(`${repo}-real`, repo);
+    expect(start()).toMatchObject({ status: 71, stdout: "", stderr: expect.stringMatching(/^claude-sandbox: cannot open .*\/repo: /) });
+    rmSync(repo);
+    expect(start()).toMatchObject({ status: 71, stdout: "" });
+    expect(existsSync(join(`${repo}-real`, ".git", "config"))).toBe(true);
+    expect(existsSync(gitDir)).toBe(false);
   });
 
   test("the ticket git workflow works inside: worktree add -b from a remote-tracking branch, commit, push without -u, fetch", () => {

@@ -21,6 +21,9 @@
 //   ("pinned"): a mount point cannot be renamed or removed, so a session cannot move ~/.config or
 //   ~/repo/.git aside and recreate it with its own content. A protected path reached through a
 //   symbolic link cannot be pinned: the layout refuses it (fail closed);
+// - the git protections and the pins only they need are made by a setup step inside bwrap's namespaces
+//   (ts/claude-sandbox-mounts.ts), not by bwrap options: bwrap refuses more than 9000 arguments. An argv or a
+//   number of mounts that would still be too large is refused with the numbers (checkSandboxSize);
 // - ~/.local (the claude binary), ~/.bun/bin, ~/ctc-runtime and ~/.config/ticket-test are read-only;
 // - new PID, IPC, UTS and cgroup namespaces, a fresh /proc, /dev and /tmp; /run/user is empty;
 // - Goal 12 ask_master: the session's own ask-bridge directory (<state dir>/ask/<session>, holding the bridge's
@@ -42,6 +45,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, type Stats, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { checkSandboxSize, type GitMount, gitMountArgs, HELPER_PREFIX } from "./claude-sandbox-mounts";
 
 /** The worker exits with this status when the sandbox is required but does not work (not retried by systemd). */
 export const EXIT_SANDBOX_UNAVAILABLE = 5;
@@ -215,7 +219,13 @@ export function within(path: string, base: string): boolean {
 }
 
 function unique(paths: string[]): string[] {
-  return paths.filter((path, index) => paths.indexOf(path) === index);
+  return [...new Set(paths)];
+}
+
+/** A directory above path is in set. */
+function isBelow(path: string, set: ReadonlySet<string>): boolean {
+  for (let dir = path; dir !== dirname(dir);) if (set.has(dir = dirname(dir))) return true;
+  return false;
 }
 
 const defined = <T>(value: T | undefined): value is T => value !== undefined;
@@ -341,7 +351,7 @@ export function githubSshFiles(text: string, home: string): { identities: string
 }
 
 /** The git common dirs (and worktree pointer files) a layout protects: see protectGit(). */
-type GitTargets = { readOnly: string[]; placeholderFiles: string[]; placeholderDirs: string[] };
+type GitTargets = { readOnly: string[]; placeholderFiles: string[]; placeholderDirs: string[]; repositories: number };
 
 /**
  * In root and in each directory directly below it (names only, lstat only): a `.git` directory is a
@@ -350,13 +360,14 @@ type GitTargets = { readOnly: string[]; placeholderFiles: string[]; placeholderD
  * A `.git` file (a worktree's pointer to its git dir) is protected as it is. A `.git` link fails closed.
  */
 function gitTargets(root: string, skip: (path: string) => boolean): GitTargets {
-  const targets: GitTargets = { readOnly: [], placeholderFiles: [], placeholderDirs: [] };
+  const targets: GitTargets = { readOnly: [], placeholderFiles: [], placeholderDirs: [], repositories: 0 };
   const candidates = [root, ...names(root).map(name => join(root, name)).filter(path => !skip(path) && isDir(path))];
   for (const dir of candidates) {
     const git = join(dir, ".git");
     const stat = lstatOrMissing(git);
     if (!stat || skip(git)) continue;
     if (stat.isSymbolicLink()) throw new Error(`The sandbox cannot protect the git dir ${git}: it is a symbolic link`);
+    if (stat.isFile() || stat.isDirectory()) targets.repositories++;
     if (stat.isFile()) { targets.readOnly.push(git); continue; }
     if (!stat.isDirectory()) continue;
     for (const name of ["hooks", "info"]) (isDir(join(git, name)) ? targets.readOnly : targets.placeholderDirs).push(join(git, name));
@@ -377,6 +388,18 @@ function gitTargets(root: string, skip: (path: string) => boolean): GitTargets {
  * (never a file's contents). Every lookup error fails closed.
  */
 export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
+  return resolveLayout(paths).layout;
+}
+
+/** What only the git protections need: mounted by the setup step (gitMountArgs), not by bwrap options. */
+type GitLayout = {
+  /** The layout's read-only paths, placeholders and pins that are there for a git repository only. */
+  paths: ReadonlySet<string>;
+  /** The scanned directory with the most repositories and worktrees, for the message of checkSandboxSize. */
+  busiest?: { dir: string; repositories: number };
+};
+
+function resolveLayout(paths: SandboxPaths): { layout: SandboxLayout; git: GitLayout } {
   const home = existing(resolve(paths.home));
   if (!home || !isDir(home)) throw new Error(`The home directory ${paths.home} does not exist`);
   for (const entry of paths.hide ?? []) {
@@ -505,25 +528,36 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   for (const name of STARTUP_FILES) protect(home, join(home, name), "file");
   for (const name of STARTUP_DIRS) protect(home, join(home, name), "dir");
   // Git: the repos directly under the working directory and HOME, and those two themselves.
-  const covered = (path: string) => inside(path) !== undefined || readOnly.some(other => other !== path && within(path, other));
+  const beforeGit = new Set([...readOnly, ...placeholderFiles, ...placeholderDirs]);
+  const readOnlySet = new Set(readOnly);
+  const covered = (path: string) => inside(path) !== undefined || isBelow(path, readOnlySet);
+  let busiest: GitLayout["busiest"];
   for (const root of unique([cwd, home])) {
     const git = gitTargets(root, covered);
+    if (git.repositories > (busiest?.repositories ?? 0)) busiest = { dir: root, repositories: git.repositories };
     const base = within(root, home) ? home : root;
     for (const path of git.readOnly) protect(base, path, "optional");
     for (const path of git.placeholderFiles) protect(base, path, "file");
     for (const path of git.placeholderDirs) protect(base, path, "dir");
+    for (const path of readOnly) readOnlySet.add(path);
   }
-  const finalReadOnly = unique(readOnly).filter(path => !readOnly.some(other => other !== path && within(path, other)));
+  const finalReadOnly = unique(readOnly).filter(path => !isBelow(path, readOnlySet));
   const finalFiles = unique(placeholderFiles).filter(path => !covered(path));
   const finalDirs = unique(placeholderDirs).filter(path => !covered(path));
 
   // Pins: every directory between a protected path (or a mask under HOME) and its base, unless it is
   // itself a mount point of the layout or lies inside a mask or a read-only path.
   const mounted = new Set([...maskedDirs, ...maskedFiles, claudeHome, ...finalReadOnly, ...finalFiles, ...finalDirs]);
-  const pinned = unique([
-    ...[...finalReadOnly, ...finalFiles, ...finalDirs].flatMap(path => between(pinBases.get(path) ?? home, path)),
+  const finalReadOnlySet = new Set(finalReadOnly);
+  const above = (path: string) => between(pinBases.get(path) ?? home, path);
+  const protectedPaths = [...finalReadOnly, ...finalFiles, ...finalDirs];
+  const pinnedByBwrap = new Set([
+    ...protectedPaths.filter(path => beforeGit.has(path)).flatMap(above),
     ...hidden.filter(mask => within(mask, home)).flatMap(mask => between(home, mask)),
-  ]).filter(dir => !mounted.has(dir) && !inside(dir) && !finalReadOnly.some(path => within(dir, path)));
+  ]);
+  const pinned = unique([...pinnedByBwrap, ...protectedPaths.flatMap(above)])
+    .filter(dir => !mounted.has(dir) && !inside(dir) && !isBelow(dir, finalReadOnlySet));
+  const gitPaths = new Set([...protectedPaths.filter(path => !beforeGit.has(path)), ...pinned.filter(dir => !pinnedByBwrap.has(dir))]);
   for (const dir of pinned) if (lstatOrMissing(dir)?.isSymbolicLink()) throw new Error(`The sandbox cannot pin ${dir}: it is a symbolic link`);
   const pins = pinned.sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
 
@@ -531,8 +565,8 @@ export function sandboxLayout(paths: SandboxPaths): SandboxLayout {
   const ask = paths.askDir === undefined ? undefined : askDirectory(stateDir, paths.askDir, claudeHome);
   // Last, once every check passed: a refused layout leaves nothing behind.
   emptyFile(stateDir);
-  return { empty, maskedDirs, maskedFiles, claudeHome, ssh: { dir: sshDir, kept }, readOnly: finalReadOnly,
-    placeholderFiles: finalFiles, placeholderDirs: finalDirs, pins, cwd, ...(ask ? { ask } : {}) };
+  return { layout: { empty, maskedDirs, maskedFiles, claudeHome, ssh: { dir: sshDir, kept }, readOnly: finalReadOnly,
+    placeholderFiles: finalFiles, placeholderDirs: finalDirs, pins, cwd, ...(ask ? { ask } : {}) }, git: { paths: gitPaths, busiest } };
 }
 
 /**
@@ -551,6 +585,8 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
   return path;
 }
 
+const GIT_MOUNT_KIND = { pins: "bind", readOnly: "readOnly", placeholderFiles: "emptyFile", placeholderDirs: "emptyDir" } as const;
+
 /**
  * The sandbox argv up to and including `--`; append the command and its arguments. It starts with
  * `setpriv --pdeathsig KILL -- bwrap` (as ts/session-pidns.ts does): setpriv execs bwrap in place (same pid), so a
@@ -559,9 +595,13 @@ function askDirectory(stateDir: string, askDir: string, claudeHome: string): str
  * dir, ~/.ssh's kept files, the read-only paths (re-applying a mask below one) and the placeholders.
  * A missing pinned directory is an empty tmpfs; placeholders and masks of missing paths leave an empty
  * file or directory on the host (the mount point bwrap creates).
+ * The mounts that only git repositories need follow in the setup step of gitMountArgs, on top of bwrap's: it copies
+ * what is mounted below a path along with it, so the masks stay. Throws when the sandbox would be too large to start
+ * (checkSandboxSize), here and so for the preflight and for every session.
  */
 export function sandboxArgs(paths: SandboxPaths): string[] {
-  const layout = sandboxLayout(paths);
+  const { layout, git } = resolveLayout(paths);
+  const byBwrap = (path: string) => !git.paths.has(path);
   const args = [
     paths.setpriv ?? DEFAULT_SETPRIV, ...PDEATHSIG_OPTIONS, "--", paths.bwrap ?? DEFAULT_BWRAP,
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
@@ -576,7 +616,7 @@ export function sandboxArgs(paths: SandboxPaths): string[] {
   // The ask bind's target lies in the /run/user tmpfs: without it bwrap would create it on the host.
   if (layout.ask && !runUser) throw new Error("The ask_master socket needs /run/user, which does not exist on this machine");
   if (lstatOrMissing(LXD_INSTALLER_SOCKET)) args.push("--ro-bind", layout.empty, LXD_INSTALLER_SOCKET);
-  for (const dir of layout.pins) {
+  for (const dir of layout.pins.filter(byBwrap)) {
     // A missing one becomes an empty tmpfs: whatever a session writes there never reaches the host.
     if (lstatOrMissing(dir)) args.push("--bind", dir, dir);
     else args.push("--tmpfs", dir);
@@ -591,16 +631,20 @@ export function sandboxArgs(paths: SandboxPaths): string[] {
   args.push("--bind", layout.claudeHome, layout.claudeHome);
   for (const { source, path } of layout.ssh.kept) args.push("--ro-bind", source, path);
   args.push("--remount-ro", layout.ssh.dir);
-  for (const path of layout.readOnly) {
+  for (const path of layout.readOnly.filter(byBwrap)) {
     args.push("--ro-bind", path, path);
     // bwrap binds from the host view, so a mask below a read-only path must be applied again.
     for (const hidden of [...layout.maskedDirs, ...layout.maskedFiles]) if (hidden !== path && within(hidden, path)) mask(hidden, args);
   }
-  for (const file of layout.placeholderFiles) args.push("--ro-bind", layout.empty, file);
-  for (const dir of layout.placeholderDirs) args.push("--tmpfs", dir, "--remount-ro", dir);
+  for (const file of layout.placeholderFiles.filter(byBwrap)) args.push("--ro-bind", layout.empty, file);
+  for (const dir of layout.placeholderDirs.filter(byBwrap)) args.push("--tmpfs", dir, "--remount-ro", dir);
   // After the /run/user tmpfs: bwrap creates the target directories inside that tmpfs, not on the host.
   if (layout.ask) args.push("--ro-bind", layout.ask, askMountDir());
-  args.push("--chdir", layout.cwd, "--");
+  const mounts = (["pins", "readOnly", "placeholderFiles", "placeholderDirs"] as const)
+    .flatMap(list => layout[list].filter(path => !byBwrap(path)).map((path): GitMount => ({ kind: GIT_MOUNT_KIND[list], path })));
+  if (!mounts.length) args.push("--chdir", layout.cwd, "--");
+  else args.push(...gitMountArgs(mounts, layout.cwd, paths.setpriv ?? DEFAULT_SETPRIV, { uid: process.getuid!(), gid: process.getgid!() }));
+  checkSandboxSize(args, mounts.length, git.busiest);
   return args;
 }
 
@@ -669,6 +713,7 @@ type Check = { kind: "absent" | "masked" | "present" | "writable" | "readonly" |
 // contents or an environment value, only check numbers. noclobber (set -C): it never truncates a file.
 // The writes run in a subshell: a failed redirection of the special builtin ":" exits dash. A masked
 // canary passes only when it can be read and is empty: a read error is a failure, not zero bytes.
+// After the arguments come "readonly" paths on stdin, one per line: the git directories, too many for arguments.
 // "connect" opens a Unix socket connection with the worker's own bun ($SANDBOX_PROBE_BUN) and sends nothing.
 const PROBE = `
 set -C
@@ -696,11 +741,15 @@ for spec; do
         "") [ ! -e "/proc/$pid" ] || failed="$failed $i" ;;
       esac ;;
     connect)
-      "$SANDBOX_PROBE_BUN" -e 'const s = require("node:net").createConnection(process.argv.at(-1)); s.on("connect", () => process.exit(0)); s.on("error", () => process.exit(1)); setTimeout(() => process.exit(1), 5000)' "$p" >/dev/null 2>&1 \\
+      "$SANDBOX_PROBE_BUN" -e 'const s = require("node:net").createConnection(process.argv.at(-1)); s.on("connect", () => process.exit(0)); s.on("error", () => process.exit(1)); setTimeout(() => process.exit(1), 5000)' "$p" </dev/null >/dev/null 2>&1 \\
         || failed="$failed $i" ;;
   esac
 done
-echo "SANDBOX-PROBE:$failed"
+while IFS= read -r p; do
+  i=$((i+1))
+  if { true > "$p"; } 2>/dev/null; then failed="$failed $i"; fi
+done
+echo "SANDBOX-PROBE:$i$failed"
 exit 0
 `;
 
@@ -968,7 +1017,7 @@ export function removeStaleAskCanaries(askRoot: string, uid: number | undefined 
 }
 
 /** Place the canaries, run the probe in the real sandbox and compare. Throws on a canary error. */
-function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<string, string | undefined>, canaries: Canaries,
+function probeSandbox(paths: SandboxPaths, { layout, git }: ReturnType<typeof resolveLayout>, env: Record<string, string | undefined>, canaries: Canaries,
                       bun: string): SandboxCheck {
   const checks: Check[] = [];
   // A canary in every hidden directory and every system tmpfs: it must not be seen inside. A hidden
@@ -988,7 +1037,7 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
   checks.push({ kind: "present", path: canaries.place(layout.cwd, "-c"), label: `the working directory ${layout.cwd} is not readable inside the sandbox` });
   const written = canaries.reserve(layout.claudeHome, "-w");
   checks.push({ kind: "writable", path: written, label: `the Claude config directory ${layout.claudeHome} is not writable inside the sandbox` });
-  for (const dir of readOnlyDirs(layout)) {
+  for (const dir of readOnlyDirs(layout).filter(dir => !git.paths.has(dir))) {
     checks.push({ kind: "readonly", path: canaries.reserve(dir, "-r"), label: `${dir} is writable inside the sandbox` });
   }
   checks.push(
@@ -1003,11 +1052,18 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
     { kind: "absent", path: ask.socket, label: `the ask_master directory ${ask.dir} is visible inside the sandbox` },
   );
 
+  // The git directories are checked too, from stdin (one path per line) unless the path itself holds a newline.
+  const gitChecks = readOnlyDirs(layout).filter(dir => git.paths.has(dir))
+    .map((dir): Check => ({ kind: "readonly", path: canaries.reserve(dir, "-r"), label: `${dir} is writable inside the sandbox` }));
+  checks.push(...gitChecks.filter(check => check.path.includes("\n")));
+  const onStdin = gitChecks.filter(check => !check.path.includes("\n"));
   const args = sandboxArgs({ ...paths, hide: [...(paths.hide ?? []), ...fileCanaries.map(canary => canary.path)], askDir: ask.dir });
   const result = spawnSync(args[0], [...args.slice(1), "/bin/sh", "-c", PROBE, "sandbox-probe", canaries.token,
     ...checks.map(check => `${check.kind}:${check.path}`)], {
-    env: { ...sessionEnvAllow(env, layout.claudeHome), SANDBOX_PROBE_BUN: bun }, encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...sessionEnvAllow(env, layout.claudeHome), SANDBOX_PROBE_BUN: bun }, encoding: "utf8", timeout: 20_000, stdio: ["pipe", "pipe", "pipe"],
+    input: onStdin.map(check => `${check.path}\n`).join(""),
   });
+  checks.push(...onStdin);
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code;
     return { ok: false, reason: code === "ETIMEDOUT" ? "the sandbox probe timed out after 20 s" : `cannot run ${args[0]}: ${code ?? "error"}` };
@@ -1018,12 +1074,15 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
     return { ok: false, reason: `the sandbox probe exited ${result.status ?? result.signal} after its report` };
   }
   if (line === undefined) {
-    // bwrap's own error, such as "setting up uid map: Permission denied" without the AppArmor profile.
+    // The setup step names the path and the error itself (HELPER_PREFIX); otherwise it is bwrap's own error, such as
+    // "setting up uid map: Permission denied" without the AppArmor profile.
     const detail = (result.stderr ?? "").split("\n").find(text => text.trim())?.trim().slice(0, 200);
+    if (detail?.startsWith(HELPER_PREFIX)) return { ok: false, reason: `the sandbox setup failed (exit ${result.status ?? result.signal}): ${detail}` };
     return { ok: false, reason: `bwrap failed (exit ${result.status ?? result.signal})${detail ? `: ${detail}` : ""}; `
       + "check the AppArmor profile /etc/apparmor.d/bwrap (deploy/systemd/README.md)" };
   }
-  const failed = line.slice("SANDBOX-PROBE:".length).trim().split(/\s+/).filter(Boolean).map(Number);
+  const [made, ...failed] = line.slice("SANDBOX-PROBE:".length).trim().split(/\s+/).map(Number);
+  if (made !== checks.length) return { ok: false, reason: `the sandbox probe made ${made} of ${checks.length} checks` };
   const reasons = failed.map(index => checks[index - 1]?.label ?? `probe check ${index} failed`);
   // Outside: the canaries are still visible, and the write inside reached the real config dir.
   const vanished = canaries.placed.filter(path => !present(path));
@@ -1046,19 +1105,20 @@ function probeSandbox(paths: SandboxPaths, layout: SandboxLayout, env: Record<st
  * or the reasons.
  */
 export function selfCheck(paths: SandboxPaths, env: Record<string, string | undefined> = process.env, bun = process.execPath): SandboxCheck {
-  let layout: SandboxLayout;
+  let resolved: ReturnType<typeof resolveLayout>;
   try {
-    layout = sandboxLayout(paths);
+    resolved = resolveLayout(paths);
   } catch (error) {
     return { ok: false, reason: (error as Error).message };
   }
+  const { layout } = resolved;
   removeStaleCanaries(canaryDirs(layout));
   removeStaleAskCanaries(join(dirname(layout.empty), "ask"));
   const canaries = new Canaries();
   let result: SandboxCheck;
   let left: string[] = [];
   try {
-    result = probeSandbox(paths, layout, env, canaries, bun);
+    result = probeSandbox(paths, resolved, env, canaries, bun);
   } catch (error) {
     result = { ok: false, reason: (error as Error).message };
   } finally {
