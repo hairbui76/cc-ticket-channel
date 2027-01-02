@@ -245,7 +245,7 @@ async function serve(auth: Auth, url: string, address: { unix: string } | { host
   async function workerChat(request: Request, path: string): Promise<Response> {
     const { actor, keyDigest } = await auth.identify(request.headers);
     const session = v1Session(request.headers);
-    const m = /^\/v1\/chat\/turns\/([0-9a-f-]{36})(?:\/(transcript|delta|end))?$/.exec(path);
+    const m = /^\/v1\/chat\/turns\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\/(transcript|delta|end))?$/.exec(path);
     const post = m?.[2] === "delta" || m?.[2] === "end";
     if (!m || request.method !== (post ? "POST" : "GET") || auth.roleOf(actor) !== "worker") throw new RequestError(404, "Unknown endpoint");
     let body: unknown;

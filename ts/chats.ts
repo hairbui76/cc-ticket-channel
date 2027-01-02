@@ -32,7 +32,8 @@
 //      GET  /v1/chat/turns/<turn>             -> {turn, chat, text, files}   the user's message
 //      GET  /v1/chat/turns/<turn>/transcript  -> {title, instructions, messages:[{role,text}], omitted}
 //          The conversation before that message, oldest first: the first message, then the newest up to
-//          120,000 characters; `omitted` messages were left out between them.
+//          120,000 characters; `omitted` messages were left out between them. Of the oldest of the
+//          last ones only the end may be there; it says so itself.
 //      POST /v1/chat/turns/<turn>/delta {offset, text, agents?} -> {offset, stop?}
 //          At most one every 50 ms, text up to 64,000 characters, the body up to 256 KB. Offsets count
 //          UTF-16 units (JavaScript's string length). `text` goes at `offset`. The answer's offset is
@@ -71,6 +72,8 @@ export const DELTA_MAX = 64_000;
 export const ANSWER_MAX = 400_000;
 export const MESSAGE_MAX = 32_000;
 export const TRANSCRIPT_MAX = 120_000;
+/** Less than this of a message that does not fit says nothing. */
+const CUT_MIN = 1000;
 export const MACHINE_MAX = 6;
 export const CHATS_MAX = 2000;
 export const ROWS_MAX = 2000;
@@ -169,6 +172,10 @@ function parseAgents(value: unknown): Agent[] | undefined {
       finished_at: time(agent.finished_at, `${at}.finished_at`) };
   });
 }
+
+/** Subagents of an answer that is over: none of them runs any more. */
+const closed = (agents: Agent[] | null): Agent[] | null => agents?.map(agent =>
+  agent.state === "running" ? { ...agent, state: "stopped", finished_at: agent.finished_at ?? new Date().toISOString() } : agent) ?? null;
 
 function parseTokens(value: unknown): Tokens | null {
   if (value === undefined || value === null) return null;
@@ -273,7 +280,7 @@ export class Chats {
       await ctx.db`INSERT INTO chat_settings (enabled) VALUES (${enabled})
         ON CONFLICT (id) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`;
       if (!enabled) {
-        await ctx.db`UPDATE chat_messages SET state = 'stopped', error = 'The chat was switched off.', finished_at = now() WHERE state = 'waiting'`;
+        await this.stopWaiting(ctx.db);
       }
       await this.broker.event(ctx, "chat_settings_set", by, null, { enabled, by });
       // In the hook, so the job behind this one already sees the switch.
@@ -282,6 +289,10 @@ export class Chats {
     if (this.enabled) this.wake();
     else await this.stopAll();
     return this.settings();
+  }
+
+  private async stopWaiting(tx: Db) {
+    await tx`UPDATE chat_messages SET state = 'stopped', error = 'The chat was switched off.', finished_at = now() WHERE state = 'waiting'`;
   }
 
   /** The switch went off: a last chat_stop to the workers, and every running text is kept. */
@@ -293,6 +304,10 @@ export class Chats {
         // The tick tries again.
         .catch(error => this.log("ending an answer", error));
     }));
+    // A hand-over that was under way put its answer back to waiting.
+    await this.broker.queue.run("chat_switch", "broker", async tx => {
+      if (!this.enabled) await this.stopWaiting(tx);
+    });
   }
 
   // ---- the admin's side (owner = the signed-in admin) ----
@@ -374,10 +389,10 @@ export class Chats {
   }
 
   /** One write of an admin to a chat: the switch and the owner are checked inside the job. */
-  private write<T>(label: string, owner: string, chat: string, job: (tx: Db, row: any) => Promise<T>): Promise<T> {
-    return this.broker.queue.run(label, owner, async tx => {
+  private write<T>(label: string, owner: string, chat: string, job: (tx: Db, row: any, after: (fn: () => void) => void) => Promise<T>): Promise<T> {
+    return this.broker.queue.run(label, owner, async (tx, ctx) => {
       this.gate();
-      return job(tx, await this.owned(tx, owner, chat));
+      return job(tx, await this.owned(tx, owner, chat), fn => ctx.afterCommit(fn));
     });
   }
 
@@ -438,16 +453,22 @@ export class Chats {
     this.gate();
     const message = isObject(body) && body.message !== undefined ? body.message : null;
     if (message !== null && (!Number.isSafeInteger(message) || (message as number) < 1)) throw bad("Invalid message");
-    const turn = await this.write("chat_stop", owner, chat, async tx => {
-      const [row] = await tx`SELECT id, turn, state FROM chat_messages WHERE chat = ${chat} AND state IN ('waiting','writing')
-        AND (${message as number | null}::bigint IS NULL OR id = ${message as number | null}::bigint)
-        ORDER BY state DESC, number LIMIT 1`;
-      if (row?.state !== "waiting") return row?.turn as string | undefined;
-      await tx`UPDATE chat_messages SET state = 'stopped', finished_at = now() WHERE id = ${row.id}`;
+    await this.write("chat_stop", owner, chat, async (tx, _chat, after) => {
+      // An answer that went to another worker has a new row: a stop for the old one means that one.
+      const [row] = await tx`SELECT m.id, m.turn, m.state FROM chat_messages m WHERE m.chat = ${chat} AND m.state IN ('waiting','writing')
+        AND (${message as number | null}::bigint IS NULL OR m.id = ${message as number | null}::bigint
+          OR EXISTS (SELECT 1 FROM chat_messages old WHERE old.id = ${message as number | null}::bigint AND old.chat = m.chat
+            AND old.state = 'failed' AND old.number < m.number AND NOT EXISTS (SELECT 1 FROM chat_messages u
+              WHERE u.chat = m.chat AND u.role = 'user' AND u.number BETWEEN old.number AND m.number)))
+        ORDER BY m.state DESC, m.number LIMIT 1`;
+      // None: it ended meanwhile, and that is what was asked for.
+      if (row?.state === "waiting") await tx`UPDATE chat_messages SET state = 'stopped', finished_at = now() WHERE id = ${row.id}`;
+      // In the hook, so a hand-over queued behind this job already sees the stop.
+      else if (row) after(() => {
+        const run = this.running.get(row.turn);
+        if (run) this.requestStop(run, null);
+      });
     });
-    // Ended meanwhile: nothing to stop, and that is what was asked for.
-    const run = turn && this.running.get(turn);
-    if (run) this.requestStop(run, null);
     this.changed(owner, chat);
     this.wake();
     return this.read(owner, chat);
@@ -650,9 +671,11 @@ export class Chats {
 
   private async assignAll() {
     if (!this.enabled) return;
+    // The chats in the order they began to wait; in a chat its first message, also after a hand-over gave it a new row.
     const rows = await this.broker.sql`SELECT m.id AS message, m.turn, m.chat, c.owner, c.level, c.type, c.chosen_worker, c.model, c.effort, c.worker,
         EXISTS (SELECT 1 FROM chat_messages w WHERE w.chat = m.chat AND w.state = 'writing') AS writing
-      FROM chat_messages m JOIN chats c ON c.id = m.chat WHERE m.state = 'waiting' AND c.deleted_at IS NULL ORDER BY m.id`;
+      FROM chat_messages m JOIN chats c ON c.id = m.chat WHERE m.state = 'waiting' AND c.deleted_at IS NULL
+      ORDER BY min(m.id) OVER (PARTITION BY m.chat), m.number`;
     const waits = new Map<string, WaitView>();
     const next: WaitView = { reason: "next", worker: null, state: null, until: null, choose: false };
     const seen = new Set<string>();
@@ -809,14 +832,17 @@ export class Chats {
     if (!run) throw notYours();
     const asked = await this.asked(run);
     const [chat] = await this.broker.sql`SELECT title FROM chats WHERE id = ${run.chat}`;
-    // The newest that fit, plus the first; the sum stops the read before it grows with the chat.
-    const rows = await this.broker.sql`SELECT role, text, first, total FROM (
+    // The newest that fit, plus the first; the sum stops the read before it grows with the chat. Of the
+    // one that crosses the limit the end is kept: one long answer must not hide the whole chat.
+    const rows = await this.broker.sql`SELECT role, first, total, size > ${TRANSCRIPT_MAX} AND NOT first AS cut,
+        CASE WHEN first OR size <= ${TRANSCRIPT_MAX} THEN text ELSE right(text, (${TRANSCRIPT_MAX} - size + length(text))::int) END AS text FROM (
         SELECT number, role, text, number = min(number) OVER () AS first, count(*) OVER ()::int AS total,
           sum(length(text)) OVER (ORDER BY number DESC) AS size
         FROM chat_messages WHERE chat = ${run.chat} AND NOT hidden AND number < ${asked.number} AND role IN ('user','assistant')
           AND state IN ('done','stopped') AND text <> '') said
-      WHERE first OR size <= ${TRANSCRIPT_MAX} ORDER BY number`;
-    const messages = rows.map((row: any) => ({ role: row.role as string, text: row.first ? row.text.slice(0, TRANSCRIPT_MAX) as string : row.text as string }));
+      WHERE first OR size <= ${TRANSCRIPT_MAX} OR size - length(text) <= ${TRANSCRIPT_MAX - CUT_MIN} ORDER BY number`;
+    const messages = rows.map((row: any) => ({ role: row.role as string, text: row.first ? row.text.slice(0, TRANSCRIPT_MAX) as string
+      : row.cut ? `[The beginning of this message was left out.]\n${row.text}` : row.text as string }));
     // instructions: a project's, for later.
     return { title: chat?.title ?? "", instructions: null, messages, omitted: rows.length ? rows[0].total - rows.length : 0 };
   }
@@ -832,7 +858,7 @@ export class Chats {
     const answer = () => ({ offset: run.text.length, ...(run.stop ? { stop: true as const } : {}) });
     // The text is being stored as it ended; if that fails the worker goes on from here.
     if (run.ending) return answer();
-    if (agents) {
+    if (agents && JSON.stringify(agents) !== JSON.stringify(run.agents)) {
       run.agents = agents;
       run.dirty = true;
       this.broker.streamChat(run.owner, { type: "agents", chat: run.chat, message: run.message, agents });
@@ -901,10 +927,10 @@ export class Chats {
         const lane = this.lanes.get(actor);
         if (lane) lane.coolUntil = this.now() + COOL_MS;
         await this.hand(run, `${actor} could not go on with this answer.`, false);
-        return { ended: true, state: "waiting" };
+        return { ended: true, state: run.stop ? "stopped" : "waiting" };
       }
       await this.finish(run, { state, session: sessionId, title, tokens, model, effort,
-        error: error ?? run.stop?.error ?? (state === "failed" ? "The worker reported an error." : null) });
+        error: error ?? (state === "done" && !run.capped ? null : run.stop?.error) ?? (state === "failed" ? "The worker reported an error." : null) });
     }
     // Ended by this call, by an earlier one whose answer was lost, or by the broker.
     const [row] = await this.broker.sql`SELECT state FROM chat_messages WHERE turn = ${turn} AND worker = ${actor}
@@ -942,7 +968,7 @@ export class Chats {
   /** The answer is over. Without a session ID the next one starts from the transcript. */
   private finish(run: Run, end: End): Promise<void> {
     return this.settle(run, "chat_end", async tx => {
-      await tx`UPDATE chat_messages SET state = ${end.state}, text = ${clean(run.text)}, agents = ${run.agents}::jsonb, error = ${end.error},
+      await tx`UPDATE chat_messages SET state = ${end.state}, text = ${clean(run.text)}, agents = ${closed(run.agents)}::jsonb, error = ${end.error},
         tokens = ${end.tokens ?? null}::jsonb, model = COALESCE(${end.model ?? null}, model), effort = COALESCE(${end.effort ?? null}, effort),
         finished_at = now() WHERE turn = ${run.turn}`;
       // The admin may have chosen somebody else meanwhile: then the session is of no use.
@@ -960,18 +986,21 @@ export class Chats {
    * where it is, marked as failed. lost: counts towards ATTEMPTS_MAX also without any text.
    */
   private hand(run: Run, error: string, lost: boolean): Promise<void> {
-    if (run.stop) return this.finish(run, { state: "stopped", session: null, error: run.stop.error });
     return this.settle(run, "chat_hand", async tx => {
       const [row] = await tx`SELECT m.id, m.number, m.attempt, c.deleted_at FROM chat_messages m JOIN chats c ON c.id = m.chat WHERE m.turn = ${run.turn}`;
       const attempt = row.attempt + (lost || run.text ? 1 : 0);
-      if (row.deleted_at || attempt >= ATTEMPTS_MAX) {
-        await tx`UPDATE chat_messages SET state = 'failed', text = ${clean(run.text)}, agents = ${run.agents}::jsonb, error = ${error},
+      if (run.stop) {
+        // Looked at here, not before: the stop may have come while this job waited in the queue.
+        await tx`UPDATE chat_messages SET state = 'stopped', text = ${clean(run.text)}, agents = ${closed(run.agents)}::jsonb, error = ${run.stop.error},
+          finished_at = now() WHERE id = ${row.id}`;
+      } else if (row.deleted_at || attempt >= ATTEMPTS_MAX) {
+        await tx`UPDATE chat_messages SET state = 'failed', text = ${clean(run.text)}, agents = ${closed(run.agents)}::jsonb, error = ${error},
           finished_at = now() WHERE id = ${row.id}`;
       } else if (!run.text) {
         await tx`UPDATE chat_messages SET state = 'waiting', turn = ${crypto.randomUUID()}, attempt = ${attempt}, worker = NULL, model = NULL,
           effort = NULL, agents = NULL, started_at = NULL WHERE id = ${row.id}`;
       } else {
-        await tx`UPDATE chat_messages SET state = 'failed', text = ${clean(run.text)}, agents = ${run.agents}::jsonb, error = ${error},
+        await tx`UPDATE chat_messages SET state = 'failed', text = ${clean(run.text)}, agents = ${closed(run.agents)}::jsonb, error = ${error},
           finished_at = now() WHERE id = ${row.id}`;
         await tx`UPDATE chat_messages SET number = number + 1 WHERE chat = ${run.chat} AND number > ${row.number}`;
         await tx`INSERT INTO chat_messages (chat, number, role, state, turn, attempt)

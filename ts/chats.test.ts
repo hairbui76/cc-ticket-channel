@@ -238,6 +238,42 @@ test("a stop that races with the end leaves one ended answer and a chat that goe
   expect(await finish(b, turn, 5)).toEqual({ ended: true, state: "stopped" });
 });
 
+test("a hand-over keeps the order of the questions, and a stop or the switch that meets it wins", async () => {
+  const b = await worker("B");
+  const away = (turn: string, length: number) => finish(b, turn, length, { state: "unavailable", session_id: null });
+  const states = async (chat: string) => (await sql`SELECT state FROM chat_messages WHERE chat = ${chat} AND role = 'assistant' ORDER BY number`)
+    .map((row: any) => row.state);
+
+  // The first question goes to the next worker before the second one that was already waiting.
+  const chat = await start("one"), turn = await turnOf(chat);
+  await chats.post("admin", chat, { text: "two" });
+  say(b, turn, 0, "half");
+  const shown = (await chats.read("admin", chat)).messages.find((message: any) => message.state === "writing")!.id;
+  await away(turn, 4);
+  const c = await worker("C");
+  await pass(1000);
+  const next = await turnOf(chat);
+  expect(await chats.question("C", c.data.session, next)).toMatchObject({ text: "one" });
+  expect(await states(chat)).toEqual(["failed", "writing", "waiting"]);
+  // The page still shows the row it knew: its stop means the answer that took its place.
+  await chats.stopAnswer("admin", chat, { message: shown });
+  expect(pushes(c, "chat_stop")).toEqual([{ kind: "chat_stop", turn: next }]);
+  await finish(c, next, 0, { state: "stopped" });
+  await drop(c);
+  await chats.remove("admin", chat);
+  await pass(60_000);
+
+  // Each of them committed right before a hand-over that is already in the queue.
+  for (const [by, run] of [["stop", (id: string) => chats.stopAnswer("admin", id, {})],
+    ["switch", () => chats.setSettings({ enabled: false }, "admin")]] as const) {
+    const id = await start(by), writing = await turnOf(id);
+    say(b, writing, 0, "half");
+    await Promise.all([run(id), away(writing, 4)]);
+    await pass(60_000);
+    expect({ by, states: await states(id) }).toEqual({ by, states: by === "stop" ? ["stopped"] : ["failed", "stopped"] });
+  }
+});
+
 test("a chat belongs to its admin: for another one every route and the live text do not exist", async () => {
   const b = await worker("B");
   const dashboard = new Dashboard(broker, new PasswordLimiter(), false, undefined, { chats } as any);

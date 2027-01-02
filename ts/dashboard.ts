@@ -1109,7 +1109,8 @@ export class Dashboard {
             // Only for the pages of the chat's admin. A page that reads slowly misses running text (it
             // sees the gap and fetches the chat) long before its stream, tickets included, is dropped.
             if (!("actor" in viewer) || creator !== viewer.actor) return;
-            if ((data as { type: string }).type === "delta" && (controller.desiredSize ?? 0) < this.backlog / 2) return;
+            const { type } = data as { type: string };
+            if ((type === "delta" || type === "agents") && (controller.desiredSize ?? 0) < this.backlog / 2) return;
           } else if ("creator" in viewer && creator !== viewer.creator) return;
           write(`event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`);
         });
